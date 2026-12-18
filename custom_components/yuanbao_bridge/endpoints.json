@@ -1,0 +1,6 @@
+{
+  "YB_ACCOUNT_BASE_URL": "https://yuanbao.tencent.com",
+  "YB_ROUTE_ENV": "",
+  "YB_HA_WS_GATEWAY_URL": "wss://device-wss.yuanbao.tencent.com/wss/connection",
+  "YB_HA_WS_PACKAGE_TYPE": "release"
+}

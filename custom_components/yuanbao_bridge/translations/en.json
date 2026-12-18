@@ -1,0 +1,45 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Sign in to XiaoYuan",
+        "description": "A QR code from the account service will be shown. Scan it with the XiaoYuan app.",
+        "data": {},
+        "submit": "Start"
+      },
+      "reconfigure": {
+        "title": "Sign in to XiaoYuan again",
+        "description": "A new QR code will be generated and this HA login ticket will be updated.",
+        "data": {},
+        "submit": "Next"
+      },
+      "qrcode_refresh": {
+        "title": "QR code expired or cancelled",
+        "description": "The current QR code can no longer be used. Generate a new one below.",
+        "data": {},
+        "submit": "⟳ Refresh QR code"
+      },
+      "qrcode_retry": {
+        "title": "XiaoYuan account service is temporarily unavailable",
+        "description": "The QR session is still valid, but the account service is temporarily unavailable. Retry this session later or refresh the QR code.",
+        "data": {},
+        "submit": "Retry later"
+      }
+    },
+    "progress": {
+      "qrcode": "{qr_code}\n\nScan the QR code with the Xiaoyuan app to log in\n\nXiaoyuan home page top-left button - App Connections - Connect Home Assistant"
+    },
+    "abort": {
+      "already_configured": "XiaoYuan Home is already set up. Use \"Reconfigure\" from the integration menu.",
+      "single_instance_allowed": "XiaoYuan Home is already set up. Use \"Reconfigure\" from the integration menu.",
+      "reauth_successful": "Signed in again. Return to the XiaoYuan app to view devices.",
+      "reconfigure_successful": "XiaoYuan Home was updated. Return to the XiaoYuan app to view devices.",
+      "qrcode_failed": "QR sign-in failed. Start again and retry.",
+      "cannot_connect": "Cannot reach the XiaoYuan account service. Retry later.",
+      "retry_later": "The XiaoYuan account service is temporarily unavailable. Retry later.",
+      "account_config_error": "QR sign-in configuration is unavailable. Contact the service provider.",
+      "account_login_required": "Sign in to the XiaoYuan app again before scanning.",
+      "invalid_url": "The account service returned an invalid QR URL. Retry later."
+    }
+  }
+}

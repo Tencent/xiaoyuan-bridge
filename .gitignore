@@ -1,0 +1,22 @@
+.venv/
+.idea/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+
+# Local logs and temporary output.
+*.log
+nohup.out
+
+# Local address file. xiaoyuan_bridge_env.json is the one to edit.
+# The other two names stay ignored so leftover copies are not committed.
+dev_override.json
+env_profiles.local.json
+xiaoyuan_bridge_env.json
+
+# Local developer scripts. Not used by the Home Assistant integration.
+scripts/
+
+# Local agent notes. Not part of the integration.
+.workbuddy/

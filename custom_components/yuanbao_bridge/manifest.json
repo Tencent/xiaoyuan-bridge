@@ -1,0 +1,19 @@
+{
+  "domain": "yuanbao_bridge",
+  "name": "小元智家 XiaoYuan Home",
+  "version": "1.0.0",
+  "config_flow": true,
+  "single_config_entry": true,
+  "dependencies": [
+    "conversation"
+  ],
+  "requirements": [
+    "websockets>=12,<16",
+    "protobuf>=4.25"
+  ],
+  "documentation": "https://github.com/YuanbaoTeam/home_assistant_yuanbaoBridge#readme",
+  "issue_tracker": "https://github.com/YuanbaoTeam/home_assistant_yuanbaoBridge/issues",
+  "codeowners": [],
+  "integration_type": "service",
+  "iot_class": "cloud_push"
+}

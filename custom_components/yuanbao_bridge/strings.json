@@ -1,0 +1,41 @@
+{
+  "config": {
+    "step": {
+      "environment": {
+        "title": "选择环境",
+        "description": "正式环境直接连接 yuanbao.tencent.com。测试和预发填写一次电脑中继地址，例如 http://192.168.x.x:18080。之后在集成的「配置」里改环境下拉即可，不用重装插件。",
+        "data": {
+          "yb_env": "环境",
+          "relay_base_url": "中继地址"
+        }
+      }
+    },
+    "error": {
+      "relay_required": "测试和预发需要填写中继地址，例如 http://192.168.x.x:18080",
+      "relay_invalid": "中继地址需要是 http 或 https 地址",
+      "profile_missing": "这台机器还没有测试或预发地址。这些地址不在开源插件里，请把本地地址文件放到 HA 配置目录的 xiaoyuan_bridge_env.json。"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "切换环境",
+        "description": "改完后插件会自动重连，不用重装，也不用重新从 GitHub 安装。测试和预发共用同一个中继地址。换环境后旧登录不能继续用，会打开扫码。",
+        "data": {
+          "yb_env": "环境",
+          "relay_base_url": "中继地址"
+        }
+      }
+    },
+    "error": {
+      "relay_required": "测试和预发需要填写中继地址，例如 http://192.168.x.x:18080",
+      "relay_invalid": "中继地址需要是 http 或 https 地址",
+      "profile_missing": "这台机器还没有测试或预发地址。这些地址不在开源插件里，请把本地地址文件放到 HA 配置目录的 xiaoyuan_bridge_env.json。"
+    },
+    "abort": {
+      "environment_changed": "环境已切换。请扫描接下来的二维码，旧登录不能跨环境使用。",
+      "environment_updated": "中继地址已更新，插件会自动重连。",
+      "production_only": "当前使用正式环境。没有本地环境文件时不能切换测试或预发。"
+    }
+  }
+}

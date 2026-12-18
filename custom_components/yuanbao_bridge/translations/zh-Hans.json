@@ -1,0 +1,45 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "登录小元账号",
+        "description": "开始后会显示账号后台生成的二维码，请使用小元 App 扫码确认。",
+        "data": {},
+        "submit": "开始"
+      },
+      "reconfigure": {
+        "title": "重新登录小元账号",
+        "description": "将重新生成二维码并更新本机登录票据。",
+        "data": {},
+        "submit": "下一步"
+      },
+      "qrcode_refresh": {
+        "title": "二维码已过期或已取消",
+        "description": "当前二维码不可继续使用，请点击下方按钮生成新的二维码。",
+        "data": {},
+        "submit": "⟳ 刷新二维码"
+      },
+      "qrcode_retry": {
+        "title": "账号服务暂时不可用",
+        "description": "二维码会话仍在有效期内，但账号服务暂时不可用。可稍后重试当前会话，或刷新二维码重新开始。",
+        "data": {},
+        "submit": "稍后重试"
+      }
+    },
+    "progress": {
+      "qrcode": "{qr_code}\n\n使用小元App扫描二维码登录\n\n小元首页左上角按钮-应用连接-连接Home Assistant"
+    },
+    "abort": {
+      "already_configured": "已经添加过小元智家，可在集成菜单中选择「重新配置」",
+      "single_instance_allowed": "已经添加过小元智家，可在集成菜单中选择「重新配置」",
+      "reauth_successful": "已重新登录小元，请回到小元 App 查看设备",
+      "reconfigure_successful": "小元智家已更新，请回到小元 App 查看设备",
+      "qrcode_failed": "扫码登录失败，请重新发起后再试",
+      "cannot_connect": "无法连接小元账号服务，请稍后重试",
+      "retry_later": "小元账号服务暂时不可用，请稍后重试",
+      "account_config_error": "扫码登录配置不可用，请联系服务提供方",
+      "account_login_required": "请在小元 App 重新登录后扫码",
+      "invalid_url": "账号服务返回的二维码地址无效，请稍后重试"
+    }
+  }
+}
