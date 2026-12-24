@@ -30,7 +30,18 @@ from .result_codes import (
 )
 from .yb_actions import ActionRejected, action_catalog, prepare_action
 
+ConfigEntryAuthFailed: type[Exception] | None
+try:
+    from homeassistant.exceptions import (
+        ConfigEntryAuthFailed as _ConfigEntryAuthFailed,
+    )
+except ImportError:  # pragma: no cover - lightweight unit test stubs
+    ConfigEntryAuthFailed = None
+else:
+    ConfigEntryAuthFailed = _ConfigEntryAuthFailed
+
 ASSISTANT = "conversation"
+SOURCE_REAUTH = "reauth"
 _LOGGER = logging.getLogger(__name__)
 ACTION_TIMEOUT_SECONDS = 10.0
 # ``controllable`` remains the legacy App switch semantics. Scene capabilities
@@ -157,8 +168,16 @@ def _trim_to_bytes(devices: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _exposed_state(hass: HomeAssistant, entity_id: Any) -> State:
     if not isinstance(entity_id, str) or not ENTITY_ID_PATTERN.fullmatch(entity_id):
         raise YBToolError("entity_id 格式无效", RESULT_ENTITY_NOT_FOUND)
+    if not async_should_expose(hass, ASSISTANT, entity_id):
+        raise YBToolError(f"{entity_id} 不存在或未开放给 Assist", RESULT_ENTITY_NOT_FOUND)
     state = hass.states.get(entity_id)
-    if state is None or not async_should_expose(hass, ASSISTANT, entity_id):
+    if state is None:
+        label = _reauth_integration_label(hass, entity_id)
+        if label is not None:
+            raise YBToolError(
+                _reauth_error_message(_registry_entity_name(hass, entity_id), label),
+                RESULT_UNAVAILABLE,
+            )
         raise YBToolError(f"{entity_id} 不存在或未开放给 Assist", RESULT_ENTITY_NOT_FOUND)
     return state
 
@@ -286,7 +305,7 @@ async def _call_action(hass: HomeAssistant, arguments: dict[str, Any]) -> dict[s
     state = _exposed_state(hass, arguments.get("entity_id"))
     _check_model(hass, state, arguments)
     _check_action_allowed(state, arguments.get("action"))
-    _check_available(state)
+    _check_available(hass, state)
     if "params" in arguments and not isinstance(arguments.get("params"), dict):
         raise YBToolError("params 必须是对象", RESULT_INVALID_PARAMS)
     params = arguments.get("params") or {}
@@ -337,15 +356,188 @@ def _check_action_allowed(state: State, action: Any) -> None:
         raise YBToolError(f"家居设备 {state.name} 不支持 {action}", RESULT_FORBIDDEN)
 
 
-def _check_available(state: State) -> None:
+def _check_available(hass: HomeAssistant, state: State) -> None:
     # Button and notify entities stay "unknown" until used; that is not offline.
     if state.state == "unavailable" or (
         state.state == "unknown" and state.domain not in {"button", "notify"}
     ):
+        label = _reauth_integration_label(hass, state.entity_id)
+        if label is not None:
+            raise YBToolError(
+                _reauth_error_message(state.name, label),
+                RESULT_UNAVAILABLE,
+            )
         raise YBToolError(
             f"家居设备 {state.name} 当前不可用，请检查电源、网络或集成",
             RESULT_UNAVAILABLE,
         )
+
+
+def _reauth_error_message(device_name: str, integration_label: str) -> str:
+    if integration_label:
+        return (
+            f"家居设备 {device_name} 所属集成（{integration_label}）"
+            "登录态已失效，请在 Home Assistant 中重新登录"
+        )
+    return (
+        f"家居设备 {device_name} 所属集成登录态已失效，"
+        "请在 Home Assistant 中重新登录"
+    )
+
+
+def _entity_registry_entry(hass: HomeAssistant, entity_id: str) -> Any | None:
+    try:
+        entity_registry = er.async_get(hass)
+        if entity_registry is None:
+            return None
+        return entity_registry.async_get(entity_id)
+    except Exception:  # pylint: disable=broad-except
+        _LOGGER.debug(
+            "Failed to look up entity registry for %s", entity_id, exc_info=True,
+        )
+        return None
+
+
+def _entity_config_entry(hass: HomeAssistant, entity_id: str) -> Any | None:
+    entry_item = _entity_registry_entry(hass, entity_id)
+    config_entry_id = str(getattr(entry_item, "config_entry_id", "") or "")
+    if not config_entry_id:
+        return None
+    config_entries = getattr(hass, "config_entries", None)
+    get_entry = getattr(config_entries, "async_get_entry", None)
+    if not callable(get_entry):
+        return None
+    try:
+        return get_entry(config_entry_id)
+    except Exception:  # pylint: disable=broad-except
+        _LOGGER.debug(
+            "Failed to look up config entry %s", config_entry_id, exc_info=True,
+        )
+        return None
+
+
+def _config_entry_label(config_entry: Any | None) -> str:
+    """Return the integration domain only; avoid entry.title which may contain PII."""
+    if config_entry is None:
+        return ""
+    return str(getattr(config_entry, "domain", "") or "").strip()
+
+
+def _integration_label(hass: HomeAssistant, entity_id: str) -> str:
+    return _config_entry_label(_entity_config_entry(hass, entity_id))
+
+
+def _registry_entity_name(hass: HomeAssistant, entity_id: str) -> str:
+    entry_item = _entity_registry_entry(hass, entity_id)
+    if entry_item is None:
+        return entity_id
+    for attr in ("name", "original_name"):
+        value = str(getattr(entry_item, attr, "") or "").strip()
+        if value:
+            return value
+    return entity_id
+
+
+def _iter_config_flows(hass: HomeAssistant, config_entry: Any, entry_id: str) -> Any:
+    flow_mgr = getattr(getattr(hass, "config_entries", None), "flow", None)
+    if flow_mgr is None:
+        return ()
+    domain = _config_entry_label(config_entry)
+    progress_by_handler = getattr(flow_mgr, "async_progress_by_handler", None)
+    progress_all = getattr(flow_mgr, "async_progress", None)
+    try:
+        if domain and callable(progress_by_handler):
+            return progress_by_handler(domain) or ()
+        if callable(progress_all):
+            return progress_all() or ()
+    except Exception:  # pylint: disable=broad-except
+        _LOGGER.debug(
+            "Failed to inspect config flows for %s", entry_id, exc_info=True,
+        )
+    return ()
+
+
+def _is_matching_reauth_flow(flow: Any, entry_id: str) -> bool:
+    if not isinstance(flow, dict):
+        return False
+    context = flow.get("context")
+    if not isinstance(context, dict):
+        return False
+    return (
+        context.get("source") == SOURCE_REAUTH
+        and str(context.get("entry_id") or "") == entry_id
+    )
+
+
+def _has_active_reauth_flow(hass: HomeAssistant, config_entry: Any) -> bool:
+    entry_id = str(getattr(config_entry, "entry_id", "") or "")
+    if not entry_id:
+        return False
+    active_flows = getattr(config_entry, "async_get_active_flows", None)
+    if callable(active_flows):
+        try:
+            flows = active_flows(hass, {SOURCE_REAUTH})
+            if next(iter(flows), None) is not None:
+                return True
+        except Exception:  # pylint: disable=broad-except
+            _LOGGER.debug(
+                "Failed to inspect active flows for %s", entry_id, exc_info=True,
+            )
+    return any(
+        _is_matching_reauth_flow(flow, entry_id)
+        for flow in _iter_config_flows(hass, config_entry, entry_id)
+    )
+
+
+def _reauth_integration_label(hass: HomeAssistant, entity_id: str) -> str | None:
+    config_entry = _entity_config_entry(hass, entity_id)
+    if config_entry is None or not _has_active_reauth_flow(hass, config_entry):
+        return None
+    return _config_entry_label(config_entry)
+
+
+def _is_auth_failed_error(err: BaseException) -> bool:
+    seen: set[int] = set()
+    current: BaseException | None = err
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if (
+            ConfigEntryAuthFailed is not None
+            and isinstance(current, ConfigEntryAuthFailed)
+        ):
+            return True
+        mro = type(current).__mro__
+        if any(cls.__name__ == "ConfigEntryAuthFailed" for cls in mro):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+async def _async_call_service(
+    hass: HomeAssistant, state: State, domain: str, service: str, data: dict[str, Any],
+) -> None:
+    try:
+        await hass.services.async_call(
+            domain, service, {"entity_id": state.entity_id, **data},
+            blocking=True, context=Context(),
+        )
+    except Exception as err:  # pylint: disable=broad-except
+        if _is_auth_failed_error(err):
+            label = _integration_label(hass, state.entity_id)
+            raise YBToolError(
+                _reauth_error_message(state.name, label),
+                RESULT_UNAVAILABLE,
+            ) from err
+        # Give a freshly scheduled entry.async_start_reauth(hass) task one loop
+        # turn to register its flow before checking active reauth state.
+        await asyncio.sleep(0)
+        label = _reauth_integration_label(hass, state.entity_id)
+        if label is not None:
+            raise YBToolError(
+                _reauth_error_message(state.name, label),
+                RESULT_UNAVAILABLE,
+            ) from err
+        raise
 
 
 def _action_timeout(arguments: dict[str, Any]) -> float:
@@ -372,10 +564,7 @@ async def _execute_accepted(
 async def _call_and_accept(
     hass: HomeAssistant, state: State, domain: str, service: str, data: dict[str, Any],
 ) -> dict[str, Any]:
-    await hass.services.async_call(
-        domain, service, {"entity_id": state.entity_id, **data},
-        blocking=True, context=Context(),
-    )
+    await _async_call_service(hass, state, domain, service, data)
     result = _describe(hass, hass.states.get(state.entity_id) or state)
     result.update(accepted=True, confirmed=False, action_status="accepted")
     return result
@@ -407,10 +596,7 @@ async def _execute_and_confirm(
     hass: HomeAssistant, state: State, domain: str, service: str, data: dict[str, Any],
     expected: str | Callable[[State], bool],
 ) -> dict[str, Any]:
-    await hass.services.async_call(
-        domain, service, {"entity_id": state.entity_id, **data},
-        blocking=True, context=Context(),
-    )
+    await _async_call_service(hass, state, domain, service, data)
     confirmed = await _wait_for_state(hass, state.entity_id, expected)
     result = _describe(hass, hass.states.get(state.entity_id) or state)
     result["confirmed"] = confirmed
