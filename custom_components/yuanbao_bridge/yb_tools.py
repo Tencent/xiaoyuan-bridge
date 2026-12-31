@@ -18,7 +18,22 @@ from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
+from . import strings as txt
 from .ha_report import MAX_HA_NAME_CHARS
+from .error_kinds import (
+    ERROR_KIND_AUTH_EXPIRED,
+    ERROR_KIND_COMMAND_REJECTED,
+    ERROR_KIND_DEVICE_NOT_RESPONDING,
+    ERROR_KIND_DEVICE_OFF,
+    ERROR_KIND_DEVICE_OFFLINE,
+    ERROR_KIND_FORBIDDEN,
+    ERROR_KIND_INTERNAL,
+    ERROR_KIND_INVALID_PARAMS,
+    ERROR_KIND_MODE_NOT_SUPPORTED,
+    ERROR_KIND_MODE_NOT_SUPPORT_TEMP,
+    ERROR_KIND_VALUE_OUT_OF_RANGE,
+    RESULT_CODE_KINDS,
+)
 from .result_codes import (
     MODEL_MISMATCH_MESSAGE,
     RESULT_ENTITY_NOT_FOUND,
@@ -111,14 +126,19 @@ YB_TOOL_NAMES = {spec["name"] for spec in YB_TOOL_SPECS}
 class YBToolError(Exception):
     """A user-facing tool error with its protocol 5.1 result code."""
 
-    def __init__(self, message: str, code: int = RESULT_INTERNAL_ERROR) -> None:
+    def __init__(
+        self, message: str, code: int = RESULT_INTERNAL_ERROR, kind: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
+        # Stable semantic kind for backend/App localization; derived from code
+        # when the raise site has nothing finer to say.
+        self.error_kind = kind or RESULT_CODE_KINDS.get(code, ERROR_KIND_INTERNAL)
 
 
 async def async_call_yb_tool(hass: HomeAssistant, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if name in ALLOWED_ARGUMENTS and set(arguments) - ALLOWED_ARGUMENTS[name]:
-        raise YBToolError("包含未支持的参数", RESULT_INVALID_PARAMS)
+        raise YBToolError(txt.APP_UNSUPPORTED_ARGUMENTS, RESULT_INVALID_PARAMS)
     if name == "yb_list_devices":
         return _list_devices(hass)
     if name == "yb_get_state":
@@ -133,19 +153,19 @@ async def async_call_yb_tool(hass: HomeAssistant, name: str, arguments: dict[str
 async def _rename_ha(hass: HomeAssistant, raw_name: Any) -> dict[str, Any]:
     """Protocol 4.10: update hass.config.location_name, reply the effective name."""
     if not isinstance(raw_name, str):
-        raise YBToolError("缺少参数 ha_name", RESULT_INVALID_PARAMS)
+        raise YBToolError(txt.APP_RENAME_MISSING, RESULT_INVALID_PARAMS)
     ha_name = raw_name.strip()
     if not ha_name:
-        raise YBToolError("ha_name 不能为空", RESULT_INVALID_PARAMS)
+        raise YBToolError(txt.APP_RENAME_EMPTY, RESULT_INVALID_PARAMS)
     if len(ha_name) > MAX_HA_NAME_CHARS:
         raise YBToolError(
-            f"ha_name 不能超过 {MAX_HA_NAME_CHARS} 个字符", RESULT_INVALID_PARAMS,
+            txt.APP_RENAME_TOO_LONG.format(max=MAX_HA_NAME_CHARS), RESULT_INVALID_PARAMS,
         )
     try:
         await hass.config.async_update(location_name=ha_name)
     except Exception as err:
         _LOGGER.warning("Failed to rename HA location_name", exc_info=True)
-        raise YBToolError(f"修改 HA 名称失败：{err}", RESULT_INTERNAL_ERROR) from err
+        raise YBToolError(txt.APP_RENAME_FAILED.format(error=err), RESULT_INTERNAL_ERROR) from err
     return {"ha_name": str(getattr(hass.config, "location_name", "") or ha_name)}
 
 
@@ -167,9 +187,12 @@ def _trim_to_bytes(devices: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _exposed_state(hass: HomeAssistant, entity_id: Any) -> State:
     if not isinstance(entity_id, str) or not ENTITY_ID_PATTERN.fullmatch(entity_id):
-        raise YBToolError("entity_id 格式无效", RESULT_ENTITY_NOT_FOUND)
+        raise YBToolError(txt.APP_ENTITY_ID_INVALID, RESULT_ENTITY_NOT_FOUND)
     if not async_should_expose(hass, ASSISTANT, entity_id):
-        raise YBToolError(f"{entity_id} 不存在或未开放给 Assist", RESULT_ENTITY_NOT_FOUND)
+        raise YBToolError(
+            txt.APP_ENTITY_NOT_FOUND.format(entity_id=entity_id),
+            RESULT_ENTITY_NOT_FOUND,
+        )
     state = hass.states.get(entity_id)
     if state is None:
         label = _reauth_integration_label(hass, entity_id)
@@ -177,8 +200,12 @@ def _exposed_state(hass: HomeAssistant, entity_id: Any) -> State:
             raise YBToolError(
                 _reauth_error_message(_registry_entity_name(hass, entity_id), label),
                 RESULT_UNAVAILABLE,
+                ERROR_KIND_AUTH_EXPIRED,
             )
-        raise YBToolError(f"{entity_id} 不存在或未开放给 Assist", RESULT_ENTITY_NOT_FOUND)
+        raise YBToolError(
+            txt.APP_ENTITY_NOT_FOUND.format(entity_id=entity_id),
+            RESULT_ENTITY_NOT_FOUND,
+        )
     return state
 
 
@@ -301,13 +328,66 @@ def _area_name(hass: HomeAssistant, entity_id: str) -> str | None:
     return area.name if area else None
 
 
+# Integrations whose climate entity rejects temperature changes while powered
+# off (Hisense raises) or silently ignores them (Xiaomi sends but the device
+# drops it). Gree and Midea apply the target without powering on, so they stay
+# out of this set: blocking them would break a working feature.
+CLIMATE_OFF_REJECTS_TEMP = frozenset({"hisense", "xiaomi_home"})
+CLIMATE_OFF_REJECTS_FAN = frozenset({"hisense"})
+CLIMATE_OFF_REJECTS_SWING = frozenset({"hisense"})
+
+
+def _climate_off_mode(state: State) -> bool:
+    return state.state == "off" or state.attributes.get("hvac_mode") == "off"
+
+
+def _check_powered_off(
+    hass: HomeAssistant, state: State, action: Any,
+) -> None:
+    """Reject operations a powered-off device cannot take, before we call it.
+
+    Only integrations known to reject (or silently drop) the command are
+    guarded, so brands that apply a target while off keep working.
+    """
+    if state.domain != "climate" or not _climate_off_mode(state):
+        return
+    if not isinstance(action, str):
+        return
+    rules = {
+        "climate.set_temperature": (
+            CLIMATE_OFF_REJECTS_TEMP, txt.APP_POWERED_OFF_TEMP,
+        ),
+        "climate.set_fan_mode": (
+            CLIMATE_OFF_REJECTS_FAN, txt.APP_POWERED_OFF_FAN,
+        ),
+        "climate.set_swing_mode": (
+            CLIMATE_OFF_REJECTS_SWING, txt.APP_POWERED_OFF_SWING,
+        ),
+    }
+    rule = rules.get(action)
+    if rule is None:
+        return
+    guarded, suffix = rule
+    if _integration_label(hass, state.entity_id) not in guarded:
+        return
+    # 5001 (not 4005): the entity is "off", not "unavailable". 4005 means the
+    # entity state is unavailable, and the App maps it to a fixed "check power
+    # and network" text, which would mislead a user who simply powered off.
+    raise YBToolError(
+        txt.APP_POWERED_OFF_PREFIX.format(name=state.name, reason=suffix),
+        RESULT_INTERNAL_ERROR,
+        ERROR_KIND_DEVICE_OFF,
+    )
+
+
 async def _call_action(hass: HomeAssistant, arguments: dict[str, Any]) -> dict[str, Any]:
     state = _exposed_state(hass, arguments.get("entity_id"))
     _check_model(hass, state, arguments)
     _check_action_allowed(state, arguments.get("action"))
     _check_available(hass, state)
+    _check_powered_off(hass, state, arguments.get("action"))
     if "params" in arguments and not isinstance(arguments.get("params"), dict):
-        raise YBToolError("params 必须是对象", RESULT_INVALID_PARAMS)
+        raise YBToolError(txt.APP_PARAMS_NOT_OBJECT, RESULT_INVALID_PARAMS)
     params = arguments.get("params") or {}
     try:
         prepared = prepare_action(state, arguments.get("action"), params)
@@ -347,13 +427,13 @@ def _check_model(
 def _check_action_allowed(state: State, action: Any) -> None:
     if _is_sensitive(state):
         raise YBToolError(
-            f"不允许对敏感家居设备 {state.entity_id} 执行 {action}", RESULT_FORBIDDEN,
+            txt.APP_SENSITIVE_FORBIDDEN.format(entity_id=state.entity_id, action=action), RESULT_FORBIDDEN,
         )
     if not isinstance(action, str) or not action:
         return
     advertised = {item["action"] for item in action_catalog(state)}
     if action not in advertised:
-        raise YBToolError(f"家居设备 {state.name} 不支持 {action}", RESULT_FORBIDDEN)
+        raise YBToolError(txt.APP_ENTITY_UNSUPPORTED_ACTION.format(name=state.name, action=action), RESULT_FORBIDDEN)
 
 
 def _check_available(hass: HomeAssistant, state: State) -> None:
@@ -366,23 +446,21 @@ def _check_available(hass: HomeAssistant, state: State) -> None:
             raise YBToolError(
                 _reauth_error_message(state.name, label),
                 RESULT_UNAVAILABLE,
+                ERROR_KIND_AUTH_EXPIRED,
             )
         raise YBToolError(
-            f"家居设备 {state.name} 当前不可用，请检查电源、网络或集成",
+            txt.APP_ENTITY_UNAVAILABLE.format(name=state.name),
             RESULT_UNAVAILABLE,
+            ERROR_KIND_DEVICE_OFFLINE,
         )
 
 
 def _reauth_error_message(device_name: str, integration_label: str) -> str:
-    if integration_label:
-        return (
-            f"家居设备 {device_name} 所属集成（{integration_label}）"
-            "登录态已失效，请在 Home Assistant 中重新登录"
-        )
-    return (
-        f"家居设备 {device_name} 所属集成登录态已失效，"
-        "请在 Home Assistant 中重新登录"
-    )
+    return txt.auth_expired(device_name, integration_label)
+
+
+def _vendor_error_message(device_name: str, kind: str) -> str:
+    return txt.vendor_error(kind, device_name)
 
 
 def _entity_registry_entry(hass: HomeAssistant, entity_id: str) -> Any | None:
@@ -513,6 +591,359 @@ def _is_auth_failed_error(err: BaseException) -> bool:
     return False
 
 
+# --- Vendor error classification -------------------------------------------
+# HA's HomeAssistantError.__str__ is always English regardless of locale, so
+# every vendor string has to be mapped here. Rules are matched against the
+# lowercased message text. Order matters: the first hit wins.
+#
+# Tuya and the HA core use translation_key, which is matched structurally
+# before any text rule runs (see _translation_key_kind).
+_TRANSLATION_KEY_KINDS = {
+    ("tuya", "command_not_accepted"): ERROR_KIND_COMMAND_REJECTED,
+    ("tuya", "command_rejected"): ERROR_KIND_COMMAND_REJECTED,
+    ("tuya", "command_rejected_with_reason"): ERROR_KIND_COMMAND_REJECTED,
+    ("tuya", "command_sign_invalid"): ERROR_KIND_AUTH_EXPIRED,
+    ("tuya", "command_rate_limited"): ERROR_KIND_COMMAND_REJECTED,
+    ("tuya", "send_command_failed"): ERROR_KIND_DEVICE_OFFLINE,
+    # Midea official integration (HA core), distinct from HACS midea_ac_lan.
+    ("midea", "device_communication_error"): ERROR_KIND_DEVICE_OFFLINE,
+    ("midea", "e1_device_off"): ERROR_KIND_DEVICE_OFF,
+    ("midea", "unable_connect_device"): ERROR_KIND_DEVICE_OFFLINE,
+    ("midea", "unable_initialize_device"): ERROR_KIND_DEVICE_OFFLINE,
+    ("midea", "unsupported_hvac_mode"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    # Roborock
+    ("roborock", "command_failed"): ERROR_KIND_COMMAND_REJECTED,
+    ("roborock", "invalid_command"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("roborock", "invalid_fan_speed"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("roborock", "invalid_q10_coordinate"): ERROR_KIND_VALUE_OUT_OF_RANGE,
+    ("roborock", "invalid_q10_zone"): ERROR_KIND_VALUE_OUT_OF_RANGE,
+    ("roborock", "segment_id_parse_error"): ERROR_KIND_INVALID_PARAMS,
+    ("roborock", "map_not_found"): ERROR_KIND_DEVICE_OFFLINE,
+    ("roborock", "position_not_found"): ERROR_KIND_DEVICE_NOT_RESPONDING,
+    ("roborock", "button_press_failed"): ERROR_KIND_COMMAND_REJECTED,
+    ("roborock", "select_option_failed"): ERROR_KIND_COMMAND_REJECTED,
+    ("roborock", "no_dock_error_to_resolve"): ERROR_KIND_COMMAND_REJECTED,
+    ("roborock", "request_fail"): ERROR_KIND_DEVICE_OFFLINE,
+    ("roborock", "update_data_fail"): ERROR_KIND_DEVICE_OFFLINE,
+    ("roborock", "map_failure"): ERROR_KIND_COMMAND_REJECTED,
+    ("roborock", "mqtt_unauthorized"): ERROR_KIND_AUTH_EXPIRED,
+    ("roborock", "invalid_credentials"): ERROR_KIND_AUTH_EXPIRED,
+    ("roborock", "invalid_user_agreement"): ERROR_KIND_AUTH_EXPIRED,
+    ("roborock", "no_user_agreement"): ERROR_KIND_AUTH_EXPIRED,
+    ("roborock", "home_data_fail"): ERROR_KIND_DEVICE_OFFLINE,
+    ("roborock", "update_options_failed"): ERROR_KIND_COMMAND_REJECTED,
+    # Ecovacs
+    ("ecovacs", "vacuum_send_command_not_supported"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("ecovacs", "vacuum_send_command_params_dict"): ERROR_KIND_INVALID_PARAMS,
+    ("ecovacs", "vacuum_send_command_params_required"): ERROR_KIND_INVALID_PARAMS,
+    ("ecovacs", "vacuum_raw_get_positions_not_supported"): (
+        ERROR_KIND_MODE_NOT_SUPPORTED
+    ),
+    ("ecovacs", "device_verification_required"): ERROR_KIND_AUTH_EXPIRED,
+    ("ecovacs", "invalid_auth"): ERROR_KIND_AUTH_EXPIRED,
+    ("ecovacs", "setup_error"): ERROR_KIND_DEVICE_OFFLINE,
+    # Broadlink
+    ("broadlink", "send_command_failed"): ERROR_KIND_DEVICE_OFFLINE,
+    ("broadlink", "connect_failed"): ERROR_KIND_DEVICE_OFFLINE,
+    ("broadlink", "device_not_found"): ERROR_KIND_DEVICE_OFFLINE,
+    ("broadlink", "command_not_found"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("broadlink", "commands_not_found"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("broadlink", "invalid_command"): ERROR_KIND_INVALID_PARAMS,
+    ("broadlink", "frequency_not_supported"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("broadlink", "rf_not_supported"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("broadlink", "rf_learn_frequency_not_supported"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("broadlink", "invalid_rf_timings"): ERROR_KIND_INVALID_PARAMS,
+    ("broadlink", "timing_too_long"): ERROR_KIND_VALUE_OUT_OF_RANGE,
+    ("broadlink", "setpoint_limits_inverted"): ERROR_KIND_VALUE_OUT_OF_RANGE,
+    ("broadlink", "transmit_failed"): ERROR_KIND_COMMAND_REJECTED,
+    ("broadlink", "learn_command_failed"): ERROR_KIND_COMMAND_REJECTED,
+    ("broadlink", "learn_commands_failed"): ERROR_KIND_COMMAND_REJECTED,
+    ("broadlink", "update_failed"): ERROR_KIND_DEVICE_OFFLINE,
+    ("broadlink", "setup_failed"): ERROR_KIND_DEVICE_OFFLINE,
+    ("broadlink", "unload_failed"): ERROR_KIND_INTERNAL,
+    # Yeelight / Orvibo / legacy Xiaomi miio
+    ("yeelight", "set_music_mode_failed"): ERROR_KIND_COMMAND_REJECTED,
+    ("orvibo", "turn_on_error"): ERROR_KIND_COMMAND_REJECTED,
+    ("orvibo", "turn_off_error"): ERROR_KIND_COMMAND_REJECTED,
+    ("orvibo", "init_error"): ERROR_KIND_DEVICE_OFFLINE,
+    ("xiaomi_miio", "invalid_fan_speed"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("xiaomi_miio", "unsupported_model"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    # --- International vendors: all use standard translation_key ---
+    # LG ThinQ
+    ("lg_thinq", "connection_error"): ERROR_KIND_DEVICE_OFFLINE,
+    ("lg_thinq", "device_not_connected"): ERROR_KIND_DEVICE_OFFLINE,
+    ("lg_thinq", "failed_to_connect_mqtt"): ERROR_KIND_DEVICE_OFFLINE,
+    # Bosch SHC
+    ("bosch_shc", "unsupported_hvac_mode"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("bosch_shc", "update_install_failed"): ERROR_KIND_COMMAND_REJECTED,
+    ("bosch_shc", "update_not_ready"): ERROR_KIND_COMMAND_REJECTED,
+    # Electrolux
+    ("electrolux", "authorization_failed"): ERROR_KIND_AUTH_EXPIRED,
+    ("electrolux", "command_validation_failed"): ERROR_KIND_INVALID_PARAMS,
+    ("electrolux", "fan_speed_not_available"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("electrolux", "generic_error"): ERROR_KIND_INTERNAL,
+    ("electrolux", "no_map_selected"): ERROR_KIND_INVALID_PARAMS,
+    ("electrolux", "read_only_option"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("electrolux", "remote_control_disabled"): ERROR_KIND_FORBIDDEN,
+    ("electrolux", "unsupported_operation"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("electrolux", "unsupported_state_for_command"): ERROR_KIND_DEVICE_OFF,
+    # Miele
+    ("miele", "invalid_option"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("miele", "set_state_error"): ERROR_KIND_COMMAND_REJECTED,
+    ("miele", "set_program_error"): ERROR_KIND_COMMAND_REJECTED,
+    ("miele", "set_program_oven_error"): ERROR_KIND_COMMAND_REJECTED,
+    ("miele", "get_programs_error"): ERROR_KIND_DEVICE_OFFLINE,
+    # Daikin
+    ("daikin", "cannot_connect"): ERROR_KIND_DEVICE_OFFLINE,
+    ("daikin", "error_communicating"): ERROR_KIND_DEVICE_OFFLINE,
+    ("daikin", "not_ready"): ERROR_KIND_DEVICE_OFFLINE,
+    ("daikin", "unsupported_device"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("daikin", "zone_hvac_mode_unsupported"): ERROR_KIND_MODE_NOT_SUPPORT_TEMP,
+    ("daikin", "zone_hvac_read_only"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("daikin", "zone_inactive"): ERROR_KIND_DEVICE_OFF,
+    ("daikin", "zone_missing"): ERROR_KIND_INVALID_PARAMS,
+    ("daikin", "zone_set_failed"): ERROR_KIND_COMMAND_REJECTED,
+    ("daikin", "zone_temperature_missing"): ERROR_KIND_INVALID_PARAMS,
+    # Honeywell
+    ("honeywell", "temp_failed"): ERROR_KIND_COMMAND_REJECTED,
+    ("honeywell", "temp_failed_range"): ERROR_KIND_VALUE_OUT_OF_RANGE,
+    ("honeywell", "temp_failed_value"): ERROR_KIND_INVALID_PARAMS,
+    ("honeywell", "hold_until_invalid_temperature"): ERROR_KIND_VALUE_OUT_OF_RANGE,
+    ("honeywell", "hold_until_invalid_mode"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("honeywell", "hold_until_temperature_mode"): ERROR_KIND_MODE_NOT_SUPPORT_TEMP,
+    ("honeywell", "fan_mode_failed"): ERROR_KIND_COMMAND_REJECTED,
+    ("honeywell", "sys_mode_failed"): ERROR_KIND_COMMAND_REJECTED,
+    ("honeywell", "away_mode_failed"): ERROR_KIND_COMMAND_REJECTED,
+    # Bosch/Siemens home appliances
+    ("home_connect", "appliance_disconnected"): ERROR_KIND_DEVICE_OFFLINE,
+    ("home_connect", "auth_error"): ERROR_KIND_AUTH_EXPIRED,
+    ("home_connect", "turn_on_not_supported"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("home_connect", "turn_off_not_supported"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("home_connect", "start_program_option_not_writable"): (
+        ERROR_KIND_MODE_NOT_SUPPORTED
+    ),
+    ("home_connect", "execute_command"): ERROR_KIND_COMMAND_REJECTED,
+    ("home_connect", "start_program"): ERROR_KIND_COMMAND_REJECTED,
+    ("home_connect", "stop_program"): ERROR_KIND_COMMAND_REJECTED,
+    ("home_connect", "set_option"): ERROR_KIND_COMMAND_REJECTED,
+    ("home_connect", "set_setting"): ERROR_KIND_COMMAND_REJECTED,
+    ("home_connect", "fetch_api_error"): ERROR_KIND_DEVICE_OFFLINE,
+    ("home_connect", "no_program_to_start"): ERROR_KIND_INVALID_PARAMS,
+    # Viessmann ViCare
+    ("vicare", "api_error"): ERROR_KIND_DEVICE_OFFLINE,
+    ("vicare", "holiday_not_supported"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("vicare", "schedule_mode_not_supported"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("vicare", "program_not_selectable"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("vicare", "program_not_activated"): ERROR_KIND_COMMAND_REJECTED,
+    ("vicare", "program_not_deactivated"): ERROR_KIND_COMMAND_REJECTED,
+    ("vicare", "holiday_end_before_start"): ERROR_KIND_INVALID_PARAMS,
+    ("vicare", "schedule_slots_overlap"): ERROR_KIND_INVALID_PARAMS,
+    ("vicare", "schedule_too_many_slots"): ERROR_KIND_INVALID_PARAMS,
+    ("vicare", "schedule_time_off_grid"): ERROR_KIND_VALUE_OUT_OF_RANGE,
+    # VeSync / Levoit
+    ("vesync", "command_failed"): ERROR_KIND_COMMAND_REJECTED,
+    ("vesync", "command_failed_no_response"): ERROR_KIND_DEVICE_NOT_RESPONDING,
+    ("vesync", "invalid_mode"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("vesync", "invalid_auth"): ERROR_KIND_AUTH_EXPIRED,
+    ("vesync", "server_error"): ERROR_KIND_DEVICE_OFFLINE,
+    ("vesync", "api_response_error"): ERROR_KIND_DEVICE_OFFLINE,
+    ("vesync", "update_failed"): ERROR_KIND_DEVICE_OFFLINE,
+    ("vesync", "power_not_supported"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("vesync", "oscillation_not_supported"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("vesync", "child_lock_not_supported"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("vesync", "display_not_supported"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("vesync", "nightlight_not_supported"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("vesync", "mute_not_supported"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("vesync", "drying_mode_not_supported"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("vesync", "auto_preference_not_supported"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("vesync", "auto_stop_not_supported"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    # SmartThings
+    ("smartthings", "authentication_failed"): ERROR_KIND_AUTH_EXPIRED,
+    ("smartthings", "missing_token"): ERROR_KIND_AUTH_EXPIRED,
+    ("smartthings", "cannot_connect"): ERROR_KIND_DEVICE_OFFLINE,
+    ("smartthings", "option_not_supported"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("smartthings", "dishwasher_machine_state"): ERROR_KIND_DEVICE_OFF,
+    ("smartthings", "remote_control_status"): ERROR_KIND_FORBIDDEN,
+    ("smartthings", "entitlement_required"): ERROR_KIND_FORBIDDEN,
+    ("smartthings", "quota_exceeded"): ERROR_KIND_FORBIDDEN,
+    # ecobee / tado / Netatmo / YoLink
+    ("ecobee", "credentials_rejected"): ERROR_KIND_AUTH_EXPIRED,
+    ("ecobee", "failed_to_refresh_tokens"): ERROR_KIND_AUTH_EXPIRED,
+    ("ecobee", "mfa_reauthentication_needed"): ERROR_KIND_AUTH_EXPIRED,
+    ("ecobee", "invalid_preset"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("ecobee", "invalid_sensor"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("netatmo", "cannot_connect"): ERROR_KIND_DEVICE_OFFLINE,
+    ("yolink", "cannot_connect"): ERROR_KIND_DEVICE_OFFLINE,
+    # HA core device domains
+    ("climate", "temp_out_of_range"): ERROR_KIND_VALUE_OUT_OF_RANGE,
+    ("climate", "humidity_out_of_range"): ERROR_KIND_VALUE_OUT_OF_RANGE,
+    ("climate", "not_valid_hvac_mode"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("climate", "not_valid_fan_mode"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("climate", "not_valid_swing_mode"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("climate", "not_valid_horizontal_swing_mode"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("climate", "not_valid_preset_mode"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("climate", "low_temp_higher_than_high_temp"): ERROR_KIND_VALUE_OUT_OF_RANGE,
+    ("climate", "missing_target_temperature_entity_feature"): (
+        ERROR_KIND_MODE_NOT_SUPPORT_TEMP
+    ),
+    ("climate", "missing_target_temperature_range_entity_feature"): (
+        ERROR_KIND_MODE_NOT_SUPPORT_TEMP
+    ),
+    ("fan", "not_valid_preset_mode"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("humidifier", "humidity_out_of_range"): ERROR_KIND_VALUE_OUT_OF_RANGE,
+    ("water_heater", "not_valid_operation_mode"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("water_heater", "operation_list_not_defined"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("number", "out_of_range"): ERROR_KIND_VALUE_OUT_OF_RANGE,
+    ("select", "not_valid_option"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("select", "no_options"): ERROR_KIND_MODE_NOT_SUPPORTED,
+    ("lock", "add_default_code"): ERROR_KIND_INVALID_PARAMS,
+}
+
+# Substring rules, checked in order. Every pattern is lowercase.
+_MESSAGE_KINDS: tuple[tuple[str, str], ...] = (
+    # --- Device powered off (Hisense, generic wording) ---
+    ("when power is off", ERROR_KIND_DEVICE_OFF),
+    ("power is off", ERROR_KIND_DEVICE_OFF),
+    ("device is off", ERROR_KIND_DEVICE_OFF),
+    ("device is turned off", ERROR_KIND_DEVICE_OFF),
+    # --- Mode blocks the operation ---
+    ("fan only", ERROR_KIND_MODE_NOT_SUPPORT_TEMP),
+    ("fan_only", ERROR_KIND_MODE_NOT_SUPPORT_TEMP),
+    ("cannot set temperature in", ERROR_KIND_MODE_NOT_SUPPORT_TEMP),
+    ("not support temperature", ERROR_KIND_MODE_NOT_SUPPORT_TEMP),
+    ("mode_not_support_temp", ERROR_KIND_MODE_NOT_SUPPORT_TEMP),
+    # --- Value / range ---
+    ("outside the configured range", ERROR_KIND_VALUE_OUT_OF_RANGE),
+    ("out of range", ERROR_KIND_VALUE_OUT_OF_RANGE),
+    ("outside valid range", ERROR_KIND_VALUE_OUT_OF_RANGE),
+    ("is not valid. accepted range", ERROR_KIND_VALUE_OUT_OF_RANGE),
+    ("exceeds the maximum", ERROR_KIND_VALUE_OUT_OF_RANGE),
+    ("invalid targettemperature", ERROR_KIND_VALUE_OUT_OF_RANGE),
+    ("targettemperature value", ERROR_KIND_VALUE_OUT_OF_RANGE),
+    # --- Parameter problems (Haier and others raise plain strings) ---
+    ("requires an integer", ERROR_KIND_INVALID_PARAMS),
+    ("invalid boolean", ERROR_KIND_INVALID_PARAMS),
+    (txt.KEYWORD_INVALID_BOOL, ERROR_KIND_INVALID_PARAMS),
+    ("invalid value", ERROR_KIND_INVALID_PARAMS),
+    # --- Unsupported mode / option / capability ---
+    ("unsupported", ERROR_KIND_MODE_NOT_SUPPORTED),
+    ("not supported", ERROR_KIND_MODE_NOT_SUPPORTED),
+    ("not valid", ERROR_KIND_MODE_NOT_SUPPORTED),
+    ("invalid hvac_mode", ERROR_KIND_MODE_NOT_SUPPORTED),
+    ("invalid preset mode", ERROR_KIND_MODE_NOT_SUPPORTED),
+    ("invalid fan mode", ERROR_KIND_MODE_NOT_SUPPORTED),
+    ("not writable", ERROR_KIND_MODE_NOT_SUPPORTED),
+    # --- Offline / removed ---
+    ("device is offline", ERROR_KIND_DEVICE_OFFLINE),
+    ("device offline", ERROR_KIND_DEVICE_OFFLINE),
+    ("removed or offline", ERROR_KIND_DEVICE_OFFLINE),
+    ("did not exist", ERROR_KIND_DEVICE_OFFLINE),
+    ("did not exist,", ERROR_KIND_DEVICE_OFFLINE),
+    ("not exist", ERROR_KIND_DEVICE_OFFLINE),
+    ("unavailable", ERROR_KIND_DEVICE_OFFLINE),
+    ("no route", ERROR_KIND_DEVICE_OFFLINE),
+    ("network", ERROR_KIND_DEVICE_OFFLINE),
+    ("connection", ERROR_KIND_DEVICE_OFFLINE),
+    ("timeout", ERROR_KIND_DEVICE_OFFLINE),
+    ("timed out", ERROR_KIND_DEVICE_OFFLINE),
+    # --- Auth ---
+    ("access_token", ERROR_KIND_AUTH_EXPIRED),
+    ("access token", ERROR_KIND_AUTH_EXPIRED),
+    ("unauthorized", ERROR_KIND_AUTH_EXPIRED),
+    ("unauthorised", ERROR_KIND_AUTH_EXPIRED),
+    ("authentication", ERROR_KIND_AUTH_EXPIRED),
+    ("token is illegal", ERROR_KIND_AUTH_EXPIRED),
+    (txt.KEYWORD_LOGIN_EXPIRED, ERROR_KIND_AUTH_EXPIRED),
+    (txt.KEYWORD_TOKEN, ERROR_KIND_AUTH_EXPIRED),
+    (txt.KEYWORD_AUTH, ERROR_KIND_AUTH_EXPIRED),
+    # --- Device did not answer ---
+    ("not responding", ERROR_KIND_DEVICE_NOT_RESPONDING),
+    ("no response", ERROR_KIND_DEVICE_NOT_RESPONDING),
+    ("did not respond", ERROR_KIND_DEVICE_NOT_RESPONDING),
+    # --- Generic command failure (must stay near the end) ---
+    ("failed to set", ERROR_KIND_COMMAND_REJECTED),
+    ("failed to turn", ERROR_KIND_COMMAND_REJECTED),
+    ("failed to start", ERROR_KIND_COMMAND_REJECTED),
+    ("failed to stop", ERROR_KIND_COMMAND_REJECTED),
+    ("failed to send", ERROR_KIND_COMMAND_REJECTED),
+    ("failed to refresh", ERROR_KIND_COMMAND_REJECTED),
+    ("could not set", ERROR_KIND_COMMAND_REJECTED),
+    ("missing parameter", ERROR_KIND_COMMAND_REJECTED),
+    ("is unknown", ERROR_KIND_COMMAND_REJECTED),
+    ("disabled", ERROR_KIND_COMMAND_REJECTED),
+    ("unknown ", ERROR_KIND_COMMAND_REJECTED),
+    ("rejected", ERROR_KIND_COMMAND_REJECTED),
+    ("not accepted", ERROR_KIND_COMMAND_REJECTED),
+    # Bare "failed" last: vendor messages almost always end this way and none
+    # of the rules above are more specific than a generic command failure.
+    ("failed", ERROR_KIND_COMMAND_REJECTED),
+)
+
+
+def _translation_key_kind(err: BaseException) -> str | None:
+    """Match HA's structured translation_key before falling back to text."""
+    domain = getattr(err, "translation_domain", None)
+    key = getattr(err, "translation_key", None)
+    if not key:
+        return None
+    if domain is not None:
+        kind = _TRANSLATION_KEY_KINDS.get((str(domain), str(key)))
+        if kind is not None:
+            return kind
+    # Domain unknown/absent: accept a unique match on the key alone.
+    matches = {
+        kind for (_dom, key_name), kind in _TRANSLATION_KEY_KINDS.items()
+        if key_name == str(key)
+    }
+    return matches.pop() if len(matches) == 1 else None
+
+
+def _message_kind(message: str) -> str | None:
+    text = message.lower()
+    for pattern, kind in _MESSAGE_KINDS:
+        if pattern in text:
+            return kind
+    return None
+
+
+def classify_error(err: BaseException) -> str:
+    """Map a vendor exception to a stable error kind for backend localization.
+
+    Walks the whole __cause__/__context__ chain in two passes so that a
+    structured translation_key found deep in the chain wins over a generic
+    English message raised by a wrapper. Vendors commonly do:
+
+        except SomeStructuredError as err:
+            raise RuntimeError("Failed to set something") from err
+    """
+    if _is_auth_failed_error(err):
+        return ERROR_KIND_AUTH_EXPIRED
+    chain = _exception_chain(err)
+    # Pass 1: structured translation_key anywhere in the chain (most reliable).
+    for current in chain:
+        kind = _translation_key_kind(current)
+        if kind is not None:
+            return kind
+    # Pass 2: message text, innermost cause first.
+    for current in reversed(chain):
+        kind = _message_kind(str(current))
+        if kind is not None:
+            return kind
+    return ERROR_KIND_COMMAND_REJECTED
+
+
+def _exception_chain(err: BaseException) -> list[BaseException]:
+    """Return the exception plus its causes/contexts, cycle-safe."""
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    current: BaseException | None = err
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        chain.append(current)
+        current = current.__cause__ or current.__context__
+    return chain
+
+
 async def _async_call_service(
     hass: HomeAssistant, state: State, domain: str, service: str, data: dict[str, Any],
 ) -> None:
@@ -527,6 +958,7 @@ async def _async_call_service(
             raise YBToolError(
                 _reauth_error_message(state.name, label),
                 RESULT_UNAVAILABLE,
+                ERROR_KIND_AUTH_EXPIRED,
             ) from err
         # Give a freshly scheduled entry.async_start_reauth(hass) task one loop
         # turn to register its flow before checking active reauth state.
@@ -536,8 +968,20 @@ async def _async_call_service(
             raise YBToolError(
                 _reauth_error_message(state.name, label),
                 RESULT_UNAVAILABLE,
+                ERROR_KIND_AUTH_EXPIRED,
             ) from err
-        raise
+        # No auth problem: classify the vendor error so the backend can render
+        # localized text. The Chinese message stays as a fallback for old apps.
+        kind = classify_error(err)
+        _LOGGER.warning(
+            "Vendor action failed: entity=%s action=%s.%s kind=%s error=%s",
+            state.entity_id, domain, service, kind, err,
+        )
+        raise YBToolError(
+            _vendor_error_message(state.name, kind),
+            RESULT_INTERNAL_ERROR,
+            kind,
+        ) from err
 
 
 def _action_timeout(arguments: dict[str, Any]) -> float:
@@ -592,6 +1036,26 @@ async def _execute(
     return result
 
 
+# Integrations that never raise on a failed control, so an unchanged state is
+# the only failure signal we get. Infrared-only integrations are excluded: they
+# have no state feedback at all, so "unchanged" means nothing there.
+SILENT_FAILURE_INTEGRATIONS = frozenset({
+    "midea_ac_lan",   # HACS Midea: 0 raises on control failure
+    "haier",          # banto6/haier: control layer barely raises
+    "xiaomi_home",    # Xiaomi: every domain except climate has 0 raises
+    "opple",          # Opple: 0 raises
+})
+# IR blasters never report state; never treat "unchanged" as a failure.
+NO_STATE_FEEDBACK_INTEGRATIONS = frozenset({
+    "hisense_aehw4a1",
+    "gree_infrared",
+})
+
+
+def _is_silent_failure_integration(hass: HomeAssistant, entity_id: str) -> bool:
+    return _integration_label(hass, entity_id) in SILENT_FAILURE_INTEGRATIONS
+
+
 async def _execute_and_confirm(
     hass: HomeAssistant, state: State, domain: str, service: str, data: dict[str, Any],
     expected: str | Callable[[State], bool],
@@ -601,6 +1065,15 @@ async def _execute_and_confirm(
     result = _describe(hass, hass.states.get(state.entity_id) or state)
     result["confirmed"] = confirmed
     result["action_status"] = "success" if confirmed else "unconfirmed"
+    if not confirmed and _is_silent_failure_integration(hass, state.entity_id):
+        # The vendor reported success but the state never moved. This is the
+        # only failure signal for integrations that never raise, so surface it
+        # instead of telling the user everything worked.
+        raise YBToolError(
+            _vendor_error_message(state.name, ERROR_KIND_DEVICE_NOT_RESPONDING),
+            RESULT_INTERNAL_ERROR,
+            ERROR_KIND_DEVICE_NOT_RESPONDING,
+        )
     return result
 
 

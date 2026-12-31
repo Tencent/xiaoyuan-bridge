@@ -702,5 +702,278 @@ class RenameHaToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("yb_rename_ha", yb_tools.YB_TOOL_NAMES)
 
 
+class ConfigEntryAuthFailed(Exception):
+    """Lightweight test double matching homeassistant.exceptions.ConfigEntryAuthFailed."""
+
+
+class IntegrationAuthFallbackTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:  # pylint: disable=invalid-name
+        self.hass = FakeHass()
+        self.old_timeout = yb_tools.CONFIRM_TIMEOUT_SECONDS
+        self.old_poll = yb_tools.CONFIRM_POLL_SECONDS
+        yb_tools.CONFIRM_TIMEOUT_SECONDS = 0.02
+        yb_tools.CONFIRM_POLL_SECONDS = 0.001
+
+    async def asyncTearDown(self) -> None:  # pylint: disable=invalid-name
+        yb_tools.CONFIRM_TIMEOUT_SECONDS = self.old_timeout
+        yb_tools.CONFIRM_POLL_SECONDS = self.old_poll
+
+    @staticmethod
+    def _setup_registry_and_flows(
+        hass: FakeHass,
+        entity_id: str,
+        *,
+        entry_id: str = "entry-hisense",
+        domain: str = "hisense",
+        title: str = "Hisense Smart Control",
+        entity_name: str = "海信空调",
+        active_flows_on_entry: list[dict[str, Any]] | None = None,
+        progress_flows: list[dict[str, Any]] | None = None,
+    ):
+        from unittest.mock import patch
+
+        class FakeConfigEntry:
+            def __init__(self) -> None:
+                self.entry_id = entry_id
+                self.domain = domain
+                self.title = title
+
+            def async_get_active_flows(self, _hass: Any, sources: set[str]):
+                if active_flows_on_entry is None:
+                    return iter(())
+                return iter(
+                    flow for flow in active_flows_on_entry
+                    if flow.get("context", {}).get("source") in sources
+                )
+
+        config_entry = FakeConfigEntry()
+
+        class FakeFlowManager:
+            def __init__(self, items: list[dict[str, Any]]) -> None:
+                self.items = items
+
+            def async_progress_by_handler(self, handler: str) -> list[dict[str, Any]]:
+                return [f for f in self.items if f.get("handler") == handler]
+
+        class FakeConfigEntries:
+            def __init__(self) -> None:
+                self.flow = FakeFlowManager(list(progress_flows or []))
+
+            def async_get_entry(self, cid: str):
+                return config_entry if cid == entry_id else None
+
+        class FakeEntityRegistry:
+            def async_get(self, eid: str):
+                if eid != entity_id:
+                    return None
+                return types.SimpleNamespace(
+                    entity_id=eid,
+                    config_entry_id=entry_id,
+                    device_id=None,
+                    area_id=None,
+                    name=entity_name,
+                    original_name="空调",
+                )
+
+        hass.config_entries = FakeConfigEntries()
+        return patch.object(yb_tools.er, "async_get", return_value=FakeEntityRegistry())
+
+    async def test_unavailable_entity_with_active_reauth_reports_reauth_reason(self) -> None:
+        state = self.hass.add(FakeState("climate.hisense_ac", "unavailable", {
+            "hvac_modes": ["off", "cool", "heat"],
+        }))
+        state.name = "海信空调"
+        reauth_flow = {
+            "handler": "hisense",
+            "context": {"source": "reauth", "entry_id": "entry-hisense"},
+        }
+        with self._setup_registry_and_flows(
+            self.hass, "climate.hisense_ac", active_flows_on_entry=[reauth_flow],
+        ):
+            with self.assertRaises(yb_tools.YBToolError) as ctx:
+                await yb_tools.async_call_yb_tool(self.hass, "yb_call_action", {
+                    "entity_id": "climate.hisense_ac",
+                    "action": "climate.set_hvac_mode",
+                    "params": {"hvac_mode": "heat"},
+                })
+        self.assertEqual(ctx.exception.code, yb_tools.RESULT_UNAVAILABLE)
+        self.assertIn("hisense", str(ctx.exception))
+        self.assertNotIn("Hisense Smart Control", str(ctx.exception))
+        self.assertIn("登录态已失效", str(ctx.exception))
+
+    async def test_unavailable_entity_falls_back_to_flow_progress_and_ignores_unrelated_flows(self) -> None:
+        state = self.hass.add(FakeState("climate.hisense_ac", "unavailable", {
+            "hvac_modes": ["off", "cool", "heat"],
+        }))
+        state.name = "海信空调"
+        unrelated = [
+            {"handler": "hisense", "context": {"source": "reconfigure", "entry_id": "entry-hisense"}},
+            {"handler": "hisense", "context": {"source": "reauth", "entry_id": "other-entry"}},
+        ]
+        with self._setup_registry_and_flows(
+            self.hass, "climate.hisense_ac", progress_flows=unrelated,
+        ):
+            with self.assertRaises(yb_tools.YBToolError) as ctx:
+                await yb_tools.async_call_yb_tool(self.hass, "yb_call_action", {
+                    "entity_id": "climate.hisense_ac",
+                    "action": "climate.set_hvac_mode",
+                    "params": {"hvac_mode": "heat"},
+                })
+        self.assertEqual(ctx.exception.code, yb_tools.RESULT_UNAVAILABLE)
+        self.assertIn("请检查电源、网络或集成", str(ctx.exception))
+
+        matching = [
+            {"handler": "hisense", "context": {"source": "reauth", "entry_id": "entry-hisense"}},
+        ]
+        with self._setup_registry_and_flows(
+            self.hass, "climate.hisense_ac", progress_flows=matching,
+        ):
+            with self.assertRaises(yb_tools.YBToolError) as ctx:
+                await yb_tools.async_call_yb_tool(self.hass, "yb_call_action", {
+                    "entity_id": "climate.hisense_ac",
+                    "action": "climate.set_hvac_mode",
+                    "params": {"hvac_mode": "heat"},
+                })
+        self.assertEqual(ctx.exception.code, yb_tools.RESULT_UNAVAILABLE)
+        self.assertIn("登录态已失效", str(ctx.exception))
+
+    async def test_missing_state_with_reauth_reports_unavailable_only_when_exposed(self) -> None:
+        reauth_flow = {
+            "handler": "hisense",
+            "context": {"source": "reauth", "entry_id": "entry-hisense"},
+        }
+        # Exposed entity missing from hass.states because setup failed on reauth
+        self.hass.exposed.add("climate.hisense_ac")
+        with self._setup_registry_and_flows(
+            self.hass, "climate.hisense_ac", progress_flows=[reauth_flow],
+        ):
+            with self.assertRaises(yb_tools.YBToolError) as ctx:
+                await yb_tools.async_call_yb_tool(self.hass, "yb_call_action", {
+                    "entity_id": "climate.hisense_ac",
+                    "action": "climate.turn_on",
+                })
+            self.assertEqual(ctx.exception.code, yb_tools.RESULT_UNAVAILABLE)
+            self.assertIn("海信空调", str(ctx.exception))
+            self.assertIn("hisense", str(ctx.exception))
+            self.assertNotIn("Hisense Smart Control", str(ctx.exception))
+
+            with self.assertRaises(yb_tools.YBToolError) as state_ctx:
+                await yb_tools.async_call_yb_tool(
+                    self.hass, "yb_get_state", {"entity_id": "climate.hisense_ac"},
+                )
+            self.assertEqual(state_ctx.exception.code, yb_tools.RESULT_UNAVAILABLE)
+
+        # Unexposed entity must NOT leak reauth status
+        self.hass.exposed.discard("climate.hisense_ac")
+        with self._setup_registry_and_flows(
+            self.hass, "climate.hisense_ac", progress_flows=[reauth_flow],
+        ):
+            with self.assertRaises(yb_tools.YBToolError) as hidden_ctx:
+                await yb_tools.async_call_yb_tool(self.hass, "yb_call_action", {
+                    "entity_id": "climate.hisense_ac",
+                    "action": "climate.turn_on",
+                })
+        self.assertEqual(hidden_ctx.exception.code, yb_tools.RESULT_ENTITY_NOT_FOUND)
+
+    async def test_service_call_raising_config_entry_auth_failed_returns_unavailable(self) -> None:
+        state = self.hass.add(FakeState("climate.hisense_ac", "off", {
+            "hvac_modes": ["off", "cool", "heat"],
+        }))
+        state.name = "海信空调"
+
+        async def fail_direct(*_args: Any, **_kwargs: Any) -> None:
+            raise ConfigEntryAuthFailed("Sign in to AIHome again")
+
+        self.hass.services.async_call = fail_direct
+        with self._setup_registry_and_flows(self.hass, "climate.hisense_ac"):
+            with self.assertRaises(yb_tools.YBToolError) as ctx:
+                await yb_tools.async_call_yb_tool(self.hass, "yb_call_action", {
+                    "entity_id": "climate.hisense_ac",
+                    "action": "climate.set_hvac_mode",
+                    "params": {"hvac_mode": "heat"},
+                })
+        self.assertEqual(ctx.exception.code, yb_tools.RESULT_UNAVAILABLE)
+        self.assertIn("hisense", str(ctx.exception))
+        self.assertNotIn("Hisense Smart Control", str(ctx.exception))
+        self.assertIn("登录态已失效", str(ctx.exception))
+
+        # Also works for chained exception on accepted-only actions (button.press)
+        btn = self.hass.add(FakeState("button.hisense_refresh", "unknown"))
+        btn.name = "强制刷新"
+
+        async def fail_chained(*_args: Any, **_kwargs: Any) -> None:
+            try:
+                raise ConfigEntryAuthFailed("token expired")
+            except ConfigEntryAuthFailed as err:
+                raise RuntimeError("Failed to refresh Hisense AC status") from err
+
+        self.hass.services.async_call = fail_chained
+        with self._setup_registry_and_flows(
+            self.hass, "button.hisense_refresh", title="alice@example.com",
+        ):
+            with self.assertRaises(yb_tools.YBToolError) as btn_ctx:
+                await yb_tools.async_call_yb_tool(self.hass, "yb_call_action", {
+                    "entity_id": "button.hisense_refresh",
+                    "action": "button.press",
+                })
+        self.assertEqual(btn_ctx.exception.code, yb_tools.RESULT_UNAVAILABLE)
+        self.assertIn("hisense", str(btn_ctx.exception))
+        self.assertNotIn("alice@example.com", str(btn_ctx.exception))
+
+    async def test_service_call_scheduling_reauth_then_raising_generic_error_is_detected(self) -> None:
+        state = self.hass.add(FakeState("climate.hisense_ac", "off", {
+            "hvac_modes": ["off", "cool", "heat"],
+        }))
+        state.name = "海信空调"
+
+        with self._setup_registry_and_flows(self.hass, "climate.hisense_ac"):
+            async def fail_and_schedule_reauth(*_args: Any, **_kwargs: Any) -> None:
+                async def register_reauth() -> None:
+                    self.hass.config_entries.flow.items.append({
+                        "handler": "hisense",
+                        "context": {"source": "reauth", "entry_id": "entry-hisense"},
+                    })
+
+                asyncio.create_task(register_reauth())
+                raise RuntimeError("Failed to turn on Hisense AC")
+
+            self.hass.services.async_call = fail_and_schedule_reauth
+            with self.assertRaises(yb_tools.YBToolError) as ctx:
+                await yb_tools.async_call_yb_tool(self.hass, "yb_call_action", {
+                    "entity_id": "climate.hisense_ac",
+                    "action": "climate.set_hvac_mode",
+                    "params": {"hvac_mode": "heat"},
+                })
+        self.assertEqual(ctx.exception.code, yb_tools.RESULT_UNAVAILABLE)
+        self.assertIn("hisense", str(ctx.exception))
+        self.assertNotIn("Hisense Smart Control", str(ctx.exception))
+        self.assertIn("登录态已失效", str(ctx.exception))
+
+    async def test_ordinary_service_error_is_classified_and_localized(self) -> None:
+        from custom_components.yuanbao_bridge.ha_adapter import HAAssistAdapter
+        from custom_components.yuanbao_bridge.result_codes import RESULT_INTERNAL_ERROR
+
+        self.hass.add(FakeState("climate.hisense_ac", "off", {
+            "hvac_modes": ["off", "cool", "heat"],
+        }))
+
+        async def fail_generic(*_args: Any, **_kwargs: Any) -> None:
+            raise RuntimeError("Failed to turn on Hisense AC")
+
+        self.hass.services.async_call = fail_generic
+        adapter = HAAssistAdapter(self.hass)
+        with self._setup_registry_and_flows(self.hass, "climate.hisense_ac"):
+            result = await adapter.async_call_tool("yb_call_action", {
+                "entity_id": "climate.hisense_ac",
+                "action": "climate.set_hvac_mode",
+                "params": {"hvac_mode": "heat"},
+            })
+        self.assertEqual(result["code"], RESULT_INTERNAL_ERROR)
+        # English vendor text must never reach the app.
+        self.assertNotIn("Failed to turn on", result["message"])
+        self.assertEqual(result["error_kind"], "command_rejected")
+        self.assertIn("拒绝了该指令", result["message"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -24,6 +24,7 @@ from .account_errors import (
     ACCOUNT_REASON_RETRY_LATER,
     PairingError,
 )
+from . import strings as txt
 from .account_login import async_begin_qr, async_wait_qr, push_endpoints, reset_endpoints
 from .const import (
     CONF_ACCESS_TOKEN,
@@ -406,12 +407,8 @@ class XiaoYuanBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
 
         async_create(
             self.hass,
-            message=(
-                "已登录小元账号。正式长连接接入信息就绪后，插件会自动连接。\n\n"
-                "如果设备列表为空，请先在 HA 的「设置 → 语音助手 → 公开」中开放设备，"
-                "再回到小元 App 刷新。"
-            ),
-            title="小元智家已登录",
+            message=txt.HA_SETUP_SUCCESS,
+            title=txt.HA_SETUP_SUCCESS_TITLE,
             notification_id=f"{DOMAIN}_pairing_success",
         )
 

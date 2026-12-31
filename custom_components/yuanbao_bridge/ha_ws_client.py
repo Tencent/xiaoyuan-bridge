@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 from .account_login import async_refresh_token, push_endpoints, reset_endpoints
+from . import strings as txt
 from .conn_protocol import (
     CMD_HA_COMMAND,
     CONFLICT_MESSAGE_41102,
@@ -202,7 +203,7 @@ class HaBridgeClient:
             "method": CMD_HA_COMMAND,
             "tool": tool,
             "success": result is not None and code == 0,
-            "error": None if code == 0 else (getattr(result, "message", "") or "指令未执行"),
+            "error": None if code == 0 else (getattr(result, "message", "") or txt.APP_COMMAND_NOT_EXECUTED),
             "elapsed_ms": round((time.monotonic() - started) * 1000),
             "at": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
@@ -220,7 +221,7 @@ class HaBridgeClient:
         if missing:
             self._set_status(
                 STATUS_WAITING_GATEWAY,
-                "缺少网关分配的公参: " + ", ".join(missing),
+                txt.HA_REASON_MISSING_GATEWAY_PARAMS.format(missing=", ".join(missing)),
             )
             return
         self._transport = HaWsTransport(self, config)
@@ -229,7 +230,7 @@ class HaBridgeClient:
     async def start(self) -> None:
         self._stopping = False
         if not self._token or not self._user_id or not self._device_id:
-            self._set_status(STATUS_REAUTH_REQUIRED, "缺少正式登录票据")
+            self._set_status(STATUS_REAUTH_REQUIRED, txt.HA_REASON_MISSING_TICKET)
             return
         self._set_status(self._baseline_status(), self._baseline_error())
         self._schedule_refresh()
@@ -313,7 +314,7 @@ class HaBridgeClient:
         self._expires_at = 0
         self._chain_issued_at = 0
         self._cancel_refresh_timer()
-        self._set_status(STATUS_REAUTH_REQUIRED, "已在 HA 中删除集成，需要重新扫码")
+        self._set_status(STATUS_REAUTH_REQUIRED, txt.HA_REASON_INTEGRATION_REMOVED)
 
     @property
     def pending_logout_biz_data(self) -> Optional[str]:
@@ -359,7 +360,7 @@ class HaBridgeClient:
             self._set_status(STATUS_OFFLINE, reason)
             return
         if action == ConnectionAction.REFRESH_TOKEN:
-            self._set_status(STATUS_OFFLINE, "票据需要刷新，正在刷新")
+            self._set_status(STATUS_OFFLINE, txt.HA_REASON_TICKET_REFRESHING)
             self._schedule_refresh_now(reconnect_after=True)
             return
         if action == ConnectionAction.REAUTH:
@@ -370,7 +371,7 @@ class HaBridgeClient:
             self._set_status(STATUS_KICKED_OUT, reason)
             return
         if action == ConnectionAction.UPGRADE:
-            self._set_status(STATUS_STOPPED, "插件版本需要升级")
+            self._set_status(STATUS_STOPPED, txt.HA_REASON_PLUGIN_UPGRADE)
             return
         self._set_status(STATUS_STOPPED, reason)
 
@@ -380,7 +381,7 @@ class HaBridgeClient:
             return
         now = int(time.time())
         if self._expires_at <= now:
-            self._set_status(STATUS_REAUTH_REQUIRED, "登录票据已过期")
+            self._set_status(STATUS_REAUTH_REQUIRED, txt.HA_REASON_TICKET_EXPIRED)
             self._notify_auth_failed()
             return
         remaining = self._expires_at - now
@@ -413,7 +414,7 @@ class HaBridgeClient:
         try:
             now = int(time.time())
             if self._expires_at and self._expires_at <= now:
-                self._set_status(STATUS_REAUTH_REQUIRED, "登录票据已过期")
+                self._set_status(STATUS_REAUTH_REQUIRED, txt.HA_REASON_TICKET_EXPIRED)
                 self._notify_auth_failed()
                 return
             try:
@@ -432,7 +433,7 @@ class HaBridgeClient:
             except Exception:  # pylint: disable=broad-except
                 _LOGGER.warning("Formal ticket refresh failed", exc_info=True)
                 self._set_status(
-                    STATUS_REAUTH_REQUIRED, "票据刷新失败，需要重新扫码"
+                    STATUS_REAUTH_REQUIRED, txt.HA_REASON_TICKET_REFRESH_FAILED
                 )
                 self._notify_auth_failed()
                 return
@@ -447,7 +448,7 @@ class HaBridgeClient:
             if new_expires_at is None or new_expires_at <= minimum_expiry:
                 self._set_status(
                     STATUS_REAUTH_REQUIRED,
-                    "票据刷新未返回足够长的新有效期，需要重新登录",
+                    txt.HA_REASON_TICKET_TOO_SHORT,
                 )
                 self._notify_auth_failed()
                 return
@@ -465,7 +466,7 @@ class HaBridgeClient:
             reconnect_after = self._reconnect_after_refresh
             self._set_status(
                 self._baseline_status(),
-                "票据已刷新，等待重连" if reconnect_after else "票据已刷新",
+                txt.HA_REASON_TICKET_REFRESHED_RECONNECT if reconnect_after else txt.HA_REASON_TICKET_REFRESHED,
             )
             self._notify_status_listeners()
             self._schedule_refresh()
@@ -494,8 +495,8 @@ class HaBridgeClient:
 
     def _baseline_error(self) -> str:
         if not self._gateway_url or not self._protocol_ready:
-            return "正式长连接地址或协议尚未就绪"
-        return "正在建立 HA 长连接"
+            return txt.HA_REASON_NO_ENDPOINT
+        return txt.HA_REASON_CONNECTING
 
     def _create_task(self, coroutine: Any, *, track: bool = True) -> Any:
         create = getattr(self._hass, "async_create_task", None)

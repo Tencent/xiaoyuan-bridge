@@ -9,6 +9,7 @@ import asyncio
 from typing import Any
 
 from .request_store import RequestDeduplicator
+from .error_kinds import ERROR_KIND_INTERNAL
 from .result_codes import (
     BUSY_MESSAGE,
     RESULT_BUSY,
@@ -104,23 +105,33 @@ class HAAssistAdapter:
 
     def _result(
         self, data: dict[str, Any], code: int = RESULT_OK, message: str = "",
+        error_kind: str = "",
     ) -> dict[str, Any]:
         return {
             "data": data,
             "error": code != RESULT_OK,
             "code": code,
             "message": message,
+            "error_kind": error_kind,
         }
 
     async def _dispatch(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name not in YB_TOOL_NAMES:
             message = f"Unknown tool: {name}"
-            return self._result({"error": message}, RESULT_INTERNAL_ERROR, message)
+            return self._result(
+                {"error": message}, RESULT_INTERNAL_ERROR, message,
+                ERROR_KIND_INTERNAL,
+            )
         try:
             data = await async_call_yb_tool(self._hass, name, arguments)
         except YBToolError as err:
-            return self._result({"error": str(err)}, err.code, str(err))
+            return self._result(
+                {"error": str(err)}, err.code, str(err), err.error_kind,
+            )
         except Exception as err:  # pylint: disable=broad-except
             message = str(err)
-            return self._result({"error": message}, RESULT_INTERNAL_ERROR, message)
+            return self._result(
+                {"error": message}, RESULT_INTERNAL_ERROR, message,
+                ERROR_KIND_INTERNAL,
+            )
         return self._result(data)

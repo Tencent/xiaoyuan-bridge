@@ -6,6 +6,8 @@ helpers and error mapping in one place. It does not perform network I/O.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+
+from . import strings as txt
 from typing import Any
 
 
@@ -84,71 +86,71 @@ ACCOUNT_CODE_POLICY: dict[int, AccountCodePolicy] = {
     20002: AccountCodePolicy(
         ACCOUNT_ACTION_LOGIN_REQUIRED,
         ACCOUNT_REASON_ACCOUNT_LOGIN_REQUIRED,
-        "小元 App 登录态已过期，请在 App 重新登录后扫码",
+        txt.LOGIN_APP_SESSION_EXPIRED,
     ),
     20005: AccountCodePolicy(
         ACCOUNT_ACTION_REFRESH_QR,
         ACCOUNT_REASON_INVALID_CODE,
-        "请求参数或二维码凭证无效",
+        txt.LOGIN_INVALID_CREDENTIALS,
     ),
     20008: AccountCodePolicy(
         ACCOUNT_ACTION_RETRY,
         ACCOUNT_REASON_RETRY_LATER,
-        "账号服务暂时不可用",
+        txt.LOGIN_SERVICE_UNAVAILABLE,
         retryable=True,
     ),
     20017: AccountCodePolicy(
         ACCOUNT_ACTION_RETRY_EXCHANGE,
         ACCOUNT_REASON_RETRY_LATER,
-        "账号服务签票失败",
+        txt.LOGIN_TICKET_ISSUE_FAILED,
         retryable=True,
     ),
     20060: AccountCodePolicy(
         ACCOUNT_ACTION_CONTINUE_POLL,
         ACCOUNT_REASON_RETRY_LATER,
-        "二维码尚未确认",
+        txt.LOGIN_QR_PENDING,
     ),
     20061: AccountCodePolicy(
         ACCOUNT_ACTION_REFRESH_QR,
         ACCOUNT_REASON_INVALID_CODE,
-        "二维码已取消，请刷新二维码",
+        txt.LOGIN_QR_CANCELLED,
     ),
     20062: AccountCodePolicy(
         ACCOUNT_ACTION_REFRESH_QR,
         ACCOUNT_REASON_INVALID_CODE,
-        "二维码已被使用，请刷新二维码",
+        txt.LOGIN_QR_USED,
     ),
     20063: AccountCodePolicy(
         ACCOUNT_ACTION_REFRESH_QR,
         ACCOUNT_REASON_INVALID_CODE,
-        "二维码已失效，请刷新二维码",
+        txt.LOGIN_QR_INVALID,
     ),
     20064: AccountCodePolicy(
         ACCOUNT_ACTION_CONFIG_ERROR,
         ACCOUNT_REASON_ACCOUNT_CONFIG_ERROR,
-        "扫码登录配置不可用，请联系服务提供方",
+        txt.LOGIN_CONFIG_UNAVAILABLE,
     ),
     20065: AccountCodePolicy(
         ACCOUNT_ACTION_REFRESH_QR,
         ACCOUNT_REASON_INVALID_CODE,
-        "操作过于频繁，请刷新二维码",
+        txt.LOGIN_TOO_FREQUENT,
     ),
     20066: AccountCodePolicy(
         ACCOUNT_ACTION_LOGIN_REQUIRED,
         ACCOUNT_REASON_ACCOUNT_LOGIN_REQUIRED,
-        "请在小元 App 使用符合条件的已登录账号扫码",
+        txt.LOGIN_ACCOUNT_REQUIREMENT,
     ),
     20067: AccountCodePolicy(
         ACCOUNT_ACTION_REFRESH_QR,
         ACCOUNT_REASON_INVALID_CODE,
-        "二维码已过期或已失效，请刷新二维码",
+        txt.LOGIN_QR_EXPIRED,
     ),
 }
 
 DEFAULT_ACCOUNT_CODE_POLICY = AccountCodePolicy(
     ACCOUNT_ACTION_QRCODE_FAILED,
     ACCOUNT_REASON_QRCODE_FAILED,
-    "扫码登录失败",
+    txt.LOGIN_FAILED,
 )
 
 ACCOUNT_CODE_RETRYABLE = {

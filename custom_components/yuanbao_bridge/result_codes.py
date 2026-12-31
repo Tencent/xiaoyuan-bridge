@@ -25,5 +25,7 @@ RESULT_SERVICE_CODES = {
     RESULT_INTERNAL_ERROR: 2006,
 }
 
-MODEL_MISMATCH_MESSAGE = "型号与实体不符，实际为 {model}"
-BUSY_MESSAGE = "HA客户端忙，请稍后再试"
+from . import strings as txt
+
+MODEL_MISMATCH_MESSAGE = txt.APP_MODEL_MISMATCH
+BUSY_MESSAGE = txt.APP_BUSY

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from . import strings as txt
 from .const import DOMAIN, MAX_ACCOUNT_VERSION_BYTES
 
 REPORT_TYPE_ONLINE = "online"
@@ -39,12 +40,12 @@ def _validate_online(
     items: list[dict[str, Any]],
 ) -> None:
     if not ha_name or len(ha_name) > MAX_HA_NAME_CHARS:
-        raise ReportDataError("ha_name 为空或超过 128 字符")
+        raise ReportDataError(txt.VALIDATION_HA_NAME_LENGTH)
     for name, value in (("ha_version", ha_version), ("plugin_version", plugin_version)):
         if len(value.encode("utf-8")) > MAX_ACCOUNT_VERSION_BYTES:
-            raise ReportDataError(f"{name} 超过 {MAX_ACCOUNT_VERSION_BYTES} 字节")
+            raise ReportDataError(txt.VALIDATION_VERSION_TOO_LONG.format(name=name, max=MAX_ACCOUNT_VERSION_BYTES))
     if len(json.dumps(items, ensure_ascii=False).encode("utf-8")) > MAX_INTEGRATIONS_BYTES:
-        raise ReportDataError("integrations 超过 512 字节")
+        raise ReportDataError(txt.VALIDATION_INTEGRATIONS_TOO_LONG)
 
 
 def build_logout_biz_data(reason: str) -> str:

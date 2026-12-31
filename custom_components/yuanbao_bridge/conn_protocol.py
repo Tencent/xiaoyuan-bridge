@@ -7,6 +7,8 @@ ws_transport.py the WSS transport.
 """
 from __future__ import annotations
 
+from . import strings as txt
+
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -83,7 +85,7 @@ OVERLOAD_CODES = {50503, 51002}
 RECONNECT_MIN_OVERLOAD_DELAY_SECONDS = 30
 RECONNECT_MAX_DELAY_SECONDS = 60
 STABLE_CONNECTION_SECONDS = 60
-CONFLICT_MESSAGE_41102 = "这台 HA 的登录信息在另一处使用"
+CONFLICT_MESSAGE_41102 = txt.HA_CONFLICT_OTHER_CONNECTION
 
 
 def reconnect_delay_seconds(

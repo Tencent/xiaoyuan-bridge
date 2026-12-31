@@ -26,16 +26,17 @@ from .const import (
     STATUS_STOPPED,
     STATUS_WAITING_GATEWAY,
 )
+from . import strings as txt
 from .entity import XiaoYuanBridgeEntity
 
 STATUS_TEXT = {
-    STATUS_CONNECTING: "正在连接小元",
-    STATUS_CONNECTED: "已连接小元",
-    STATUS_OFFLINE: "长连接离线",
-    STATUS_REAUTH_REQUIRED: "需要重新登录",
-    STATUS_WAITING_GATEWAY: "等待正式长连接配置",
-    STATUS_KICKED_OUT: "登录已在其他连接使用",
-    STATUS_STOPPED: "连接已停止",
+    STATUS_CONNECTING: txt.HA_STATUS_CONNECTING,
+    STATUS_CONNECTED: txt.HA_STATUS_CONNECTED,
+    STATUS_OFFLINE: txt.HA_STATUS_OFFLINE,
+    STATUS_REAUTH_REQUIRED: txt.HA_STATUS_REAUTH_REQUIRED,
+    STATUS_WAITING_GATEWAY: txt.HA_STATUS_WAITING_GATEWAY,
+    STATUS_KICKED_OUT: txt.HA_STATUS_KICKED_OUT,
+    STATUS_STOPPED: txt.HA_STATUS_STOPPED,
 }
 STATUS_ICON = {
     STATUS_CONNECTING: "mdi:cloud-sync",
@@ -60,7 +61,7 @@ async def async_setup_entry(
 class XiaoYuanBridgeConnectionSensor(XiaoYuanBridgeEntity, SensorEntity):
     """Show why the bridge is offline without requiring the user to read logs."""
 
-    _attr_name = "连接状态"
+    _attr_name = txt.HA_CONNECTION_SENSOR
 
     def __init__(self, entry: ConfigEntry, client: Any, plugin_version: str) -> None:
         super().__init__(entry, client)
@@ -79,28 +80,28 @@ class XiaoYuanBridgeConnectionSensor(XiaoYuanBridgeEntity, SensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         command = self._client.last_command or {}
         return {
-            "插件版本": self._plugin_version,
-            "当前环境": ENV_LABELS.get(
-                endpoints_for_entry(self._entry).env, "正式环境"
+            txt.HA_ATTR_PLUGIN_VERSION: self._plugin_version,
+            txt.HA_ATTR_ENV: ENV_LABELS.get(
+                endpoints_for_entry(self._entry).env, txt.HA_ENV_RELEASE
             ),
-            "设备编号": self._entry.data.get(CONF_DEVICE_ID),
-            "小元账号": _mask_user_id(self._entry.data.get(CONF_USER_ID)),
-            "票据链签发时间": _format_expire_at(
+            txt.HA_ATTR_DEVICE_ID: self._entry.data.get(CONF_DEVICE_ID),
+            txt.HA_ATTR_ACCOUNT: _mask_user_id(self._entry.data.get(CONF_USER_ID)),
+            txt.HA_ATTR_TICKET_ISSUED_AT: _format_expire_at(
                 self._entry.data.get(CONF_CHAIN_ISSUED_AT)
             ),
-            "票据到期时间": _format_expire_at(
+            txt.HA_ATTR_TICKET_EXPIRE_AT: _format_expire_at(
                 self._entry.data.get(CONF_TOKEN_EXPIRES_AT)
             ),
-            "最近票据刷新时间": getattr(self._client, "last_token_refresh_at", None),
-            "最近连接成功时间": self._client.last_connected_at,
-            "最近断开时间": self._client.last_disconnected_at,
-            "最近断开原因": self._client.last_disconnect_reason,
-            "最近指令": _command_name(command),
-            "最近指令时间": command.get("at"),
-            "最近指令结果": _command_result(command),
-            "最近指令耗时": f"{command['elapsed_ms']} ms" if "elapsed_ms" in command else None,
-            "最近错误": self._client.last_error,
-            "处理建议": _advice(self._client),
+            txt.HA_ATTR_LAST_REFRESH: getattr(self._client, "last_token_refresh_at", None),
+            txt.HA_ATTR_LAST_CONNECTED: self._client.last_connected_at,
+            txt.HA_ATTR_LAST_DISCONNECTED: self._client.last_disconnected_at,
+            txt.HA_ATTR_LAST_DISCONNECT_REASON: self._client.last_disconnect_reason,
+            txt.HA_ATTR_LAST_COMMAND: _command_name(command),
+            txt.HA_ATTR_LAST_COMMAND_AT: command.get("at"),
+            txt.HA_ATTR_LAST_COMMAND_RESULT: _command_result(command),
+            txt.HA_ATTR_LAST_COMMAND_ELAPSED: f"{command['elapsed_ms']} ms" if "elapsed_ms" in command else None,
+            txt.HA_ATTR_LAST_ERROR: self._client.last_error,
+            txt.HA_ATTR_ADVICE: _advice(self._client),
         }
 
 
@@ -124,14 +125,14 @@ def _format_expire_at(value: Any) -> str | None:
 
 def _advice(client: Any) -> str:
     if client.status == STATUS_KICKED_OUT:
-        return "登录已在其他连接使用，请检查是否有重复实例"
+        return txt.HA_ADVICE_KICKED_OUT
     if client.status == STATUS_STOPPED:
-        return "连接已停止，请检查最近错误或升级插件"
+        return txt.HA_ADVICE_STOPPED
     if client.auth_failed:
-        return "重新扫码登录"
+        return txt.HA_ADVICE_REAUTH
     if client.status == STATUS_WAITING_GATEWAY:
-        return "等待后台提供正式长连接地址和协议"
-    return "检查长连接配置，或点“重新连接”"
+        return txt.HA_ADVICE_WAITING_GATEWAY
+    return txt.HA_ADVICE_DEFAULT
 
 
 def _command_name(command: dict[str, Any]) -> Any:
@@ -144,5 +145,5 @@ def _command_result(command: dict[str, Any]) -> Any:
     if not command:
         return None
     if command.get("success"):
-        return "成功"
-    return command.get("error") or "失败"
+        return txt.HA_COMMAND_SUCCESS
+    return command.get("error") or txt.HA_COMMAND_FAILED

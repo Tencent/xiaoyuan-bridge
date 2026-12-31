@@ -203,6 +203,39 @@ class AdapterAlignmentTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(bad["error"])
         self.assertIn("message", bad)
 
+    async def test_integration_auth_failure_flows_through_command_dispatch(self):
+        from custom_components.yuanbao_bridge import ha_command
+        from test_yb_tools import ConfigEntryAuthFailed
+
+        hass = FakeHass()
+        state = hass.add(FakeState("climate.hisense_ac", "off", {
+            "hvac_modes": ["off", "cool", "heat"],
+        }))
+        state.name = "海信空调"
+
+        async def fail_auth(*_args, **_kwargs):
+            raise ConfigEntryAuthFailed("Sign in to AIHome again")
+
+        hass.services.async_call = fail_auth
+        adapter = HAAssistAdapter(hass)
+        push = ha_command.HaCommandPush(
+            request_id="req-auth-1",
+            type="control",
+            biz_data=json.dumps({
+                "entity_id": "climate.hisense_ac",
+                "action": "climate.set_hvac_mode",
+                "params": {"hvac_mode": "heat"},
+            }),
+            timeout_ms=10000,
+        )
+        result = await ha_command.async_dispatch(adapter, push)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.code, RESULT_UNAVAILABLE)
+        self.assertIn("登录态已失效", result.message)
+        # Protocol 4.9: only code 5001 carries error_kind; 4005 stays empty and
+        # the backend maps it from the code alone.
+        self.assertEqual(result.biz_data, "")
+
     async def test_concurrency_limit_returns_4029_without_queueing(self):
         started = asyncio.Event()
         release = asyncio.Event()

@@ -1,7 +1,7 @@
 """Mode A QR login against the XiaoYuan account backend.
 
-The HA plugin is the login端. It calls only getCode, checkStatus, exchange and the
-existing token/refresh endpoint. App-side getInfo/confirm are not called here.
+The HA plugin is the login side. It calls only getCode, checkStatus, exchange and
+the existing token/refresh endpoint. App-side getInfo/confirm are not called here.
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from urllib.parse import quote, urlparse
 
 import aiohttp
 
+from . import strings as txt
 from .account_errors import (
     ACCOUNT_ACTION_CONTINUE_POLL,
     ACCOUNT_ACTION_RETRY_EXCHANGE,
@@ -91,7 +92,7 @@ def _active_endpoints() -> BridgeEndpoints:
         announce_env=False,
     )
 
-REFRESH_QR_HINT = "请刷新二维码重新扫码"
+REFRESH_QR_HINT = txt.LOGIN_REFRESH_QR_HINT
 
 _TIMEOUT_ERRORS: tuple[type[BaseException], ...] = (asyncio.TimeoutError,)
 if hasattr(aiohttp, "ServerTimeoutError"):
@@ -166,7 +167,7 @@ async def _post(
     if not endpoints.account_base_url:
         raise AccountLoginError(
             ACCOUNT_REASON_ACCOUNT_CONFIG_ERROR,
-            "测试或预发环境需要填写中继地址",
+            txt.LOGIN_RELAY_REQUIRED,
         )
     url = f"{endpoints.account_base_url}{path}"
     session = _get_session(hass)
@@ -262,7 +263,7 @@ async def _post_get_code_with_retry(
         raise last_error
     raise AccountLoginError(
         ACCOUNT_REASON_RETRY_LATER,
-        "账号服务暂时不可用，请稍后重试",
+        txt.LOGIN_SERVICE_RETRY,
         retryable=True,
     )
 
@@ -306,7 +307,7 @@ async def _confirm_exchange_timeout(
     except AccountLoginError as err:
         raise AccountLoginError(
             ACCOUNT_REASON_INVALID_CODE,
-            f"兑换超时后无法确认结果，{REFRESH_QR_HINT}",
+            txt.LOGIN_EXCHANGE_TIMEOUT.format(hint=REFRESH_QR_HINT),
             timed_out=err.timed_out,
         ) from err
     if response.code != ACCOUNT_CODE_SUCCESS:
@@ -319,12 +320,12 @@ async def _confirm_exchange_timeout(
     if status == 5:
         raise AccountLoginError(
             ACCOUNT_REASON_INVALID_CODE,
-            f"登录票据已生成但本地未收到，{REFRESH_QR_HINT}",
+            txt.LOGIN_TICKET_NOT_RECEIVED.format(hint=REFRESH_QR_HINT),
             backend_code=20062,
         )
     raise AccountLoginError(
         ACCOUNT_REASON_INVALID_CODE,
-        f"兑换结果不确定，{REFRESH_QR_HINT}",
+        txt.LOGIN_EXCHANGE_UNCERTAIN.format(hint=REFRESH_QR_HINT),
         backend_code=20062,
     )
 
@@ -392,7 +393,7 @@ async def async_wait_qr(hass: Any, session: dict[str, Any]) -> dict[str, Any]:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise AccountLoginError(
-                ACCOUNT_REASON_INVALID_CODE, "二维码已过期"
+                ACCOUNT_REASON_INVALID_CODE, txt.LOGIN_QR_EXPIRED_SHORT
             )
         try:
             response = await _post(
@@ -437,7 +438,7 @@ async def async_wait_qr(hass: Any, session: dict[str, Any]) -> dict[str, Any]:
         server_expires_in = safe_int(data.get("expiresIn"), 0)
         if server_expires_in <= 0:
             raise AccountLoginError(
-                ACCOUNT_REASON_INVALID_CODE, "二维码已过期"
+                ACCOUNT_REASON_INVALID_CODE, txt.LOGIN_QR_EXPIRED_SHORT
             )
         if status == 2:
             return await _exchange_credential(
@@ -451,7 +452,7 @@ async def async_wait_qr(hass: Any, session: dict[str, Any]) -> dict[str, Any]:
         if status in (3, 4, 5):
             raise AccountLoginError(
                 ACCOUNT_REASON_INVALID_CODE,
-                f"扫码会话终态 status={status}",
+                txt.LOGIN_SESSION_FINAL.format(status=status),
             )
         raise AccountLoginError(
             ACCOUNT_REASON_QRCODE_FAILED,

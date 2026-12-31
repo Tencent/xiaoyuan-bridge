@@ -10,6 +10,7 @@ import json
 import math
 from typing import Any, Callable, Optional
 
+from . import strings as txt
 from .result_codes import RESULT_FORBIDDEN, RESULT_INVALID_PARAMS
 
 ActionExpectation = Optional[Callable[[Any], bool]]
@@ -110,17 +111,17 @@ def action_catalog(state: Any) -> list[dict[str, Any]]:
 def prepare_action(state: Any, action: Any, params: Any) -> PreparedAction:
     """Validate one action against the entity's current catalog."""
     if not isinstance(action, str) or not action:
-        raise ActionRejected("action 必须是非空字符串")
+        raise ActionRejected(txt.APP_ACTION_REQUIRED)
     if action not in _SERVICES:
-        raise ActionRejected(f"不支持的动作 {action}", RESULT_FORBIDDEN)
+        raise ActionRejected(txt.APP_ACTION_UNSUPPORTED.format(action=action), RESULT_FORBIDDEN)
     if params is None:
         params = {}
     if not isinstance(params, dict):
-        raise ActionRejected("params 必须是对象")
+        raise ActionRejected(txt.APP_PARAMS_NOT_OBJECT)
     schemas = _schemas(state)
     schema = schemas.get(action)
     if schema is None:
-        raise ActionRejected(f"家居设备 {state.name} 不支持 {action}", RESULT_FORBIDDEN)
+        raise ActionRejected(txt.APP_ACTION_NOT_SUPPORTED.format(name=state.name, action=action), RESULT_FORBIDDEN)
     data = _validate_params(action, params, schema)
     if action in _ACCEPTED_ONLY:
         return PreparedAction(*_SERVICES[action], data, False, None)
@@ -316,10 +317,10 @@ def _flag_schemas(
 def _validate_params(action: str, params: dict[str, Any], schema: dict[str, Any]) -> dict[str, Any]:
     unknown = set(params) - set(schema)
     if unknown:
-        raise ActionRejected("包含未支持的参数")
+        raise ActionRejected(txt.APP_UNSUPPORTED_ARGUMENTS)
     if action == "light.turn_on":
         if len(params) > 1:
-            raise ActionRejected("一次调用只能设置一个参数")
+            raise ActionRejected(txt.APP_ONLY_ONE_PARAM)
         if not params:
             return {}
         key = next(iter(params))
@@ -328,7 +329,7 @@ def _validate_params(action: str, params: dict[str, Any], schema: dict[str, Any]
         return {}
     if set(params) != set(schema):
         missing = ", ".join(sorted(set(schema) - set(params)))
-        raise ActionRejected(f"缺少参数 {missing}")
+        raise ActionRejected(txt.APP_MISSING_PARAM.format(param=missing))
     key = next(iter(params))
     return {key: _validate_value(key, params[key], schema[key])}
 
@@ -340,53 +341,53 @@ def _validate_value(key: str, value: Any, schema: dict[str, Any]) -> Any:
         if isinstance(value, float) and value.is_integer():
             value = int(value)
         if isinstance(value, bool) or not isinstance(value, int):
-            raise ActionRejected(f"{key} 必须是整数")
+            raise ActionRejected(txt.APP_PARAM_MUST_BE_INT.format(key=key))
         _check_bounds(key, value, schema)
         return value
     if kind == "number":
         if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ActionRejected(f"{key} 必须是有效数字")
+            raise ActionRejected(txt.APP_PARAM_MUST_BE_NUMBER.format(key=key))
         number = float(value)
         if not math.isfinite(number):
-            raise ActionRejected(f"{key} 必须是有效数字")
+            raise ActionRejected(txt.APP_PARAM_MUST_BE_NUMBER.format(key=key))
         _check_bounds(key, number, schema)
         return number
     if kind == "boolean":
         if not isinstance(value, bool):
-            raise ActionRejected(f"{key} 必须是布尔值")
+            raise ActionRejected(txt.APP_PARAM_MUST_BE_BOOL.format(key=key))
         return value
     if kind == "string":
         if not isinstance(value, str) or not value:
-            raise ActionRejected(f"{key} 必须是非空字符串")
+            raise ActionRejected(txt.APP_PARAM_MUST_BE_STRING.format(key=key))
         options = schema.get("enum")
         if options is not None and value not in options:
-            raise ActionRejected(f"不支持 {key} {value}，可选值：{', '.join(options)}")
+            raise ActionRejected(txt.APP_PARAM_BAD_ENUM.format(key=key, value=value, options=", ".join(options)))
         if key == "message":
             _validate_notify_message(value)
         return value
     if kind == "array":
         return _validate_rgb(value)
-    raise ActionRejected(f"无法校验参数 {key}")
+    raise ActionRejected(txt.APP_PARAM_UNCHECKABLE.format(key=key))
 
 
 def _check_bounds(key: str, value: float, schema: dict[str, Any]) -> None:
     minimum = schema.get("minimum")
     maximum = schema.get("maximum")
     if minimum is not None and maximum is not None and not minimum <= value <= maximum:
-        raise ActionRejected(f"{key} 必须在 {minimum} 到 {maximum} 之间")
+        raise ActionRejected(txt.APP_PARAM_OUT_OF_BOUNDS.format(key=key, min=minimum, max=maximum))
     step = schema.get("step")
     if step:
         if abs((value - (minimum or 0)) / step - round((value - (minimum or 0)) / step)) > 1e-6:
-            raise ActionRejected(f"{key} 必须按 {step} 的步进调整")
+            raise ActionRejected(txt.APP_PARAM_BAD_STEP.format(key=key, step=step))
 
 
 def _validate_rgb(value: Any) -> list[int]:
     if not isinstance(value, (list, tuple)) or len(value) != 3:
-        raise ActionRejected("rgb_color 必须是 3 个 0 到 255 的整数")
+        raise ActionRejected(txt.APP_RGB_INVALID)
     colors = []
     for item in value:
         if isinstance(item, bool) or not isinstance(item, int) or not 0 <= item <= 255:
-            raise ActionRejected("rgb_color 必须是 3 个 0 到 255 的整数")
+            raise ActionRejected(txt.APP_RGB_INVALID)
         colors.append(item)
     return colors
 
@@ -397,17 +398,17 @@ def _validate_notify_message(message: str) -> None:
         try:
             value = json.loads(text)
         except json.JSONDecodeError as err:
-            raise ActionRejected("message 必须是播放文本、文本指令或 Seek") from err
+            raise ActionRejected(txt.APP_NOTIFY_MESSAGE_INVALID) from err
         if _is_seek(value) or _is_command(value):
             return
-        raise ActionRejected("message 必须是播放文本、文本指令或 Seek")
+        raise ActionRejected(txt.APP_NOTIFY_MESSAGE_INVALID)
     if len(text) >= 2 and text[0] == text[-1] and text[0] in {'"', "'"}:
         inner = text[1:-1]
         if inner and text[0] not in inner and "\n" not in inner:
             return
-        raise ActionRejected("message 必须是播放文本、文本指令或 Seek")
+        raise ActionRejected(txt.APP_NOTIFY_MESSAGE_INVALID)
     if any(char in text for char in ":[]{}") or "\n" in text:
-        raise ActionRejected("message 必须是播放文本、文本指令或 Seek")
+        raise ActionRejected(txt.APP_NOTIFY_MESSAGE_INVALID)
 
 
 def _is_seek(value: Any) -> bool:

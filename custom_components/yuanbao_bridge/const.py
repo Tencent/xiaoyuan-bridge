@@ -9,7 +9,9 @@ from typing import Any
 from urllib.parse import urlparse
 
 DOMAIN = "yuanbao_bridge"
-TITLE = "小元智家"
+from . import strings as txt
+
+TITLE = txt.HA_INTEGRATION_TITLE
 PLATFORMS = ["sensor", "button"]
 ENDPOINTS_FILENAME = "endpoints.json"
 DEV_OVERRIDE_FILENAME = "dev_override.json"
@@ -67,9 +69,9 @@ ENV_RELEASE = "release"
 ENV_TEST = "test"
 ENV_PRE = "pre"
 ENV_LABELS = {
-    ENV_RELEASE: "正式环境",
-    ENV_TEST: "测试环境",
-    ENV_PRE: "预发环境",
+    ENV_RELEASE: txt.HA_ENV_RELEASE,
+    ENV_TEST: txt.HA_ENV_TEST,
+    ENV_PRE: txt.HA_ENV_PRE,
 }
 HEADER_TARGET_ENV = "X-YB-Target-Env"
 
@@ -410,4 +412,4 @@ EVENT_CORE_CONFIG_UPDATE = "core_config_updated"
 
 # HaReportRsp codes (protocol v0.7 section 5.4).
 REPORT_CODE_UNBOUND = 2001
-UNBOUND_MESSAGE = "这台 HA 已解绑，需要重新扫码登录"
+UNBOUND_MESSAGE = txt.HA_UNBOUND

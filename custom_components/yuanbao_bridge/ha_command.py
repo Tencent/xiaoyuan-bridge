@@ -7,7 +7,8 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from .result_codes import RESULT_OK
+from . import strings as txt
+from .result_codes import RESULT_INTERNAL_ERROR, RESULT_OK
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -96,7 +97,7 @@ def _as_text(raw: Any) -> str:
     if isinstance(raw, bytes):
         return raw.decode("utf-8")
     if not isinstance(raw, str):
-        raise BizDataError("biz_data 必须是字符串或空值")
+        raise BizDataError(txt.VALIDATION_BIZ_DATA_TYPE)
     return raw
 
 
@@ -108,11 +109,11 @@ def decode_biz_data(raw: Any) -> dict[str, Any]:
     try:
         value = json.loads(text)
     except (TypeError, ValueError) as err:
-        raise BizDataError("biz_data 不是合法 JSON") from err
+        raise BizDataError(txt.VALIDATION_BIZ_DATA_JSON) from err
     if value is None:
         return {}
     if not isinstance(value, dict):
-        raise BizDataError("biz_data 必须是 JSON object")
+        raise BizDataError(txt.VALIDATION_BIZ_DATA_OBJECT)
     return value
 
 
@@ -141,7 +142,19 @@ def _build_result(
 ) -> HaCommandResultReq:
     code = _as_int(result.get("code", RESULT_OK))
     message = str(result.get("message") or "")
-    biz_data = "" if code else encode_biz_data(result.get("data"))
+    if code:
+        # Protocol 4.9 says biz_data is empty when code != 0. We extend this
+        # only for 5001: that code carries no sub-semantics, so the stable
+        # error_kind rides along for backend localization. Every other code
+        # keeps the protocol's empty biz_data untouched.
+        error_kind = str(result.get("error_kind") or "")
+        biz_data = (
+            encode_biz_data({"error_kind": error_kind})
+            if error_kind and code == RESULT_INTERNAL_ERROR
+            else ""
+        )
+    else:
+        biz_data = encode_biz_data(result.get("data"))
     exec_ms = max(0, int((time.monotonic() - started) * 1000))
     return HaCommandResultReq(
         request_id=push.request_id,

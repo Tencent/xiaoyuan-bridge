@@ -9,6 +9,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
+from . import strings as txt
 from .entity import XiaoYuanBridgeEntity
 
 
@@ -22,7 +23,7 @@ async def async_setup_entry(
 class XiaoYuanBridgeReconnectButton(XiaoYuanBridgeEntity, ButtonEntity):
     """Retry immediately instead of waiting for the next automatic reconnect."""
 
-    _attr_name = "重新连接"
+    _attr_name = txt.HA_RECONNECT_BUTTON
     _attr_icon = "mdi:refresh"
 
     def __init__(self, entry: ConfigEntry, client: Any) -> None:
