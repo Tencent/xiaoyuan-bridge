@@ -245,6 +245,101 @@ class ConfigFlowCancellationTest(unittest.TestCase):
         self.assertIsNotNone(flow._qr_session)
         self.assertIsNotNone(flow._qr_task)
 
+    def test_multi_account_identity_and_reauth_preservation(self):
+        config_flow = self._import_config_flow()
+        flow = config_flow.XiaoYuanBridgeConfigFlow()
+        hass = FakeHass()
+        hass.config = types.SimpleNamespace(location_name="My Home")
+        flow.hass = hass
+
+        # 1. First entry uses deterministic default device_id (backwards compatible)
+        flow._async_current_entries = lambda: []
+        first_identity = asyncio.run(flow._async_resolve_identity("user"))
+
+        # 2. Second entry generates a distinct salted device_id
+        existing_entry = types.SimpleNamespace(
+            entry_id="entry-1",
+            title="小元智家",
+            data={"device_id": first_identity["device_id"], "user_id": "user-1111"},
+        )
+        flow._async_current_entries = lambda: [existing_entry]
+        second_identity = asyncio.run(flow._async_resolve_identity("user"))
+        self.assertNotEqual(first_identity["device_id"], second_identity["device_id"])
+        self.assertEqual(len(second_identity["device_id"]), 36)
+
+        # 3. Reauth reuses the existing entry's device_id
+        second_entry = types.SimpleNamespace(
+            entry_id="entry-2",
+            title="小元智家 (2222)",
+            data={"device_id": second_identity["device_id"], "user_id": "user-2222"},
+        )
+        flow._get_reauth_entry = lambda: second_entry
+        reauth_identity = asyncio.run(flow._async_resolve_identity("reauth"))
+        self.assertEqual(reauth_identity["device_id"], second_identity["device_id"])
+
+    def test_multi_account_prevents_duplicate_user_and_allows_second_user(self):
+        config_flow = self._import_config_flow()
+        existing_entry = types.SimpleNamespace(
+            entry_id="entry-1",
+            title="小元智家",
+            data={"device_id": "dev-1", "user_id": "user-1111"},
+        )
+
+        # Duplicate user_id aborts with already_configured
+        dup_flow = config_flow.XiaoYuanBridgeConfigFlow()
+        dup_flow._qr_origin = "user"
+        dup_flow._async_current_entries = lambda: [existing_entry]
+        dup_flow._qr_credential = {
+            "token": "tok-1",
+            "user_id": "user-1111",
+            "user_type": "wx",
+            "expires_at": 1000,
+            "chain_issued_at": 900,
+            "device_id": "dev-2",
+        }
+        dup_result = asyncio.run(dup_flow.async_step_qrcode_success())
+        self.assertEqual(dup_result, {"type": "abort", "reason": "already_configured"})
+
+        # Different user_id succeeds with distinct title
+        ok_flow = config_flow.XiaoYuanBridgeConfigFlow()
+        ok_flow._qr_origin = "user"
+        ok_flow._async_current_entries = lambda: [existing_entry]
+        ok_flow.async_set_unique_id = lambda uid: asyncio.sleep(0)
+        ok_flow._abort_if_unique_id_configured = lambda: None
+        ok_flow.async_create_entry = lambda **kwargs: {"type": "create_entry", **kwargs}
+        ok_flow._notify_pairing_success = lambda: None
+        ok_flow._qr_credential = {
+            "token": "tok-2",
+            "user_id": "user-2222",
+            "user_type": "wx",
+            "expires_at": 1000,
+            "chain_issued_at": 900,
+            "device_id": "dev-2",
+        }
+        ok_result = asyncio.run(ok_flow.async_step_qrcode_success())
+        self.assertEqual(ok_result["type"], "create_entry")
+        self.assertEqual(ok_result["title"], "小元智家 (2222)")
+        self.assertEqual(ok_result["data"]["device_id"], "dev-2")
+
+    def test_request_store_path_isolated_per_entry(self):
+        from custom_components.yuanbao_bridge import _request_store_path
+
+        hass = types.SimpleNamespace(
+            config=types.SimpleNamespace(path=lambda name: f"/config/{name}")
+        )
+        self.assertEqual(
+            _request_store_path(hass, "entry-a"),
+            "/config/.yuanbao_bridge_requests_entry-a.json",
+        )
+        self.assertEqual(
+            _request_store_path(hass, "entry-b"),
+            "/config/.yuanbao_bridge_requests_entry-b.json",
+        )
+        self.assertEqual(
+            _request_store_path(hass),
+            "/config/.yuanbao_bridge_requests.json",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
