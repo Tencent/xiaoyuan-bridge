@@ -30,7 +30,8 @@
       "qrcode": "{qr_code}\n\n使用小元App扫描二维码登录\n\n小元首页左上角按钮-应用连接-连接Home Assistant"
     },
     "abort": {
-      "already_configured": "已经添加过小元智家，可在集成菜单中选择「重新配置」",
+      "already_configured": "此小元账号已绑定，可在对应条目的菜单中选择「重新配置」",
+      "account_mismatch": "扫码的小元账号与当前条目不一致，请使用原绑定账号重新扫码",
       "single_instance_allowed": "已经添加过小元智家，可在集成菜单中选择「重新配置」",
       "reauth_successful": "已重新登录小元，请回到小元 App 查看设备",
       "reconfigure_successful": "小元智家已更新，请回到小元 App 查看设备",

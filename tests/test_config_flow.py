@@ -300,14 +300,18 @@ class ConfigFlowCancellationTest(unittest.TestCase):
         dup_result = asyncio.run(dup_flow.async_step_qrcode_success())
         self.assertEqual(dup_result, {"type": "abort", "reason": "already_configured"})
 
-        # Different user_id succeeds with distinct title
+        # Different user_id succeeds with non-PII sequential title & user_id unique_id
         ok_flow = config_flow.XiaoYuanBridgeConfigFlow()
         ok_flow._qr_origin = "user"
         ok_flow._async_current_entries = lambda: [existing_entry]
-        ok_flow.async_set_unique_id = lambda uid: asyncio.sleep(0)
+        recorded_uid = []
+        recorded_notify = []
+        async def _set_uid(uid):
+            recorded_uid.append(uid)
+        ok_flow.async_set_unique_id = _set_uid
         ok_flow._abort_if_unique_id_configured = lambda: None
         ok_flow.async_create_entry = lambda **kwargs: {"type": "create_entry", **kwargs}
-        ok_flow._notify_pairing_success = lambda: None
+        ok_flow._notify_pairing_success = lambda device_id="": recorded_notify.append(device_id)
         ok_flow._qr_credential = {
             "token": "tok-2",
             "user_id": "user-2222",
@@ -318,27 +322,89 @@ class ConfigFlowCancellationTest(unittest.TestCase):
         }
         ok_result = asyncio.run(ok_flow.async_step_qrcode_success())
         self.assertEqual(ok_result["type"], "create_entry")
-        self.assertEqual(ok_result["title"], "小元智家 (2222)")
+        self.assertEqual(ok_result["title"], "小元智家 2")
         self.assertEqual(ok_result["data"]["device_id"], "dev-2")
+        self.assertEqual(recorded_uid, ["user-2222"])
+        self.assertEqual(recorded_notify, ["dev-2"])
 
-    def test_request_store_path_isolated_per_entry(self):
+    def test_reauth_and_reconfigure_reject_account_mismatch(self):
+        config_flow = self._import_config_flow()
+        entry_a = types.SimpleNamespace(
+            entry_id="entry-a",
+            title="小元智家",
+            data={"device_id": "dev-a", "user_id": "user-a"},
+        )
+        entry_b = types.SimpleNamespace(
+            entry_id="entry-b",
+            title="小元智家 2",
+            data={"device_id": "dev-b", "user_id": "user-b"},
+        )
+
+        for origin in ("reauth", "reconfigure"):
+            with self.subTest(origin=origin):
+                # Scanning a different account must abort without updating or notifying
+                flow = config_flow.XiaoYuanBridgeConfigFlow()
+                flow._qr_origin = origin
+                flow._async_current_entries = lambda: [entry_a, entry_b]
+                if origin == "reauth":
+                    flow._get_reauth_entry = lambda: entry_a
+                else:
+                    flow._get_reconfigure_entry = lambda: entry_a
+                updated = []
+                notified = []
+                flow.async_update_reload_and_abort = lambda *a, **kw: updated.append((a, kw))
+                flow._notify_pairing_success = lambda device_id="": notified.append(device_id)
+                flow._qr_credential = {
+                    "token": "tok-b",
+                    "user_id": "user-b",
+                    "user_type": "wx",
+                    "expires_at": 1000,
+                    "chain_issued_at": 900,
+                    "device_id": "dev-a",
+                }
+                res = asyncio.run(flow.async_step_qrcode_success())
+                self.assertEqual(res, {"type": "abort", "reason": "account_mismatch"})
+                self.assertEqual(updated, [])
+                self.assertEqual(notified, [])
+
+                # Scanning the original bound account succeeds and preserves title
+                flow._qr_credential = {
+                    "token": "tok-a-new",
+                    "user_id": "user-a",
+                    "user_type": "wx",
+                    "expires_at": 2000,
+                    "chain_issued_at": 1900,
+                    "device_id": "dev-a",
+                }
+                flow.async_update_reload_and_abort = lambda entry, **kw: {"type": "updated", "entry": entry, **kw}
+                res_ok = asyncio.run(flow.async_step_qrcode_success())
+                self.assertEqual(res_ok["type"], "updated")
+                self.assertEqual(res_ok["title"], "小元智家")
+                self.assertEqual(notified, ["dev-a"])
+
+    def test_request_store_path_isolated_and_migrates_legacy_once(self):
+        import os
+        import tempfile
         from custom_components.yuanbao_bridge import _request_store_path
 
-        hass = types.SimpleNamespace(
-            config=types.SimpleNamespace(path=lambda name: f"/config/{name}")
-        )
-        self.assertEqual(
-            _request_store_path(hass, "entry-a"),
-            "/config/.yuanbao_bridge_requests_entry-a.json",
-        )
-        self.assertEqual(
-            _request_store_path(hass, "entry-b"),
-            "/config/.yuanbao_bridge_requests_entry-b.json",
-        )
-        self.assertEqual(
-            _request_store_path(hass),
-            "/config/.yuanbao_bridge_requests.json",
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            hass = types.SimpleNamespace(
+                config=types.SimpleNamespace(path=lambda name: os.path.join(tmp, name))
+            )
+            legacy = os.path.join(tmp, ".yuanbao_bridge_requests.json")
+            with open(legacy, "w", encoding="utf-8") as fh:
+                fh.write('{"req-1": {"ok": true}}')
+
+            # Legacy single-account entry migrates the file once
+            migrated = _request_store_path(hass, "entry-a", migrate_legacy=True)
+            self.assertEqual(migrated, os.path.join(tmp, ".yuanbao_bridge_requests_entry-a.json"))
+            self.assertTrue(os.path.exists(migrated))
+            self.assertFalse(os.path.exists(legacy))
+
+            # Second entry gets its own isolated path and does not touch entry-a
+            second = _request_store_path(hass, "entry-b", migrate_legacy=False)
+            self.assertEqual(second, os.path.join(tmp, ".yuanbao_bridge_requests_entry-b.json"))
+            self.assertFalse(os.path.exists(second))
 
 
 if __name__ == "__main__":
