@@ -30,7 +30,8 @@
       "qrcode": "{qr_code}\n\nScan the QR code with the Xiaoyuan app to log in\n\nXiaoyuan home page top-left button - App Connections - Connect Home Assistant"
     },
     "abort": {
-      "already_configured": "XiaoYuan Home is already set up. Use \"Reconfigure\" from the integration menu.",
+      "already_configured": "This XiaoYuan account is already configured. Use \"Reconfigure\" on its entry.",
+      "account_mismatch": "Scanned XiaoYuan account does not match this entry. Sign in with the originally bound account.",
       "single_instance_allowed": "XiaoYuan Home is already set up. Use \"Reconfigure\" from the integration menu.",
       "reauth_successful": "Signed in again. Return to the XiaoYuan app to view devices.",
       "reconfigure_successful": "XiaoYuan Home was updated. Return to the XiaoYuan app to view devices.",

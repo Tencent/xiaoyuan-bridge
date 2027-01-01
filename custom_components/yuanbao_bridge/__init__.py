@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any
 
 from .const import (
@@ -35,7 +36,7 @@ async def async_setup_entry(hass: Any, entry: Any) -> bool:
         identity["ha_name"],
     )
 
-    if entry.title != TITLE:
+    if not entry.title:
         hass.config_entries.async_update_entry(entry, title=TITLE)
 
     device_id = str(entry.data.get(CONF_DEVICE_ID) or identity["device_id"])
@@ -56,7 +57,13 @@ async def async_setup_entry(hass: Any, entry: Any) -> bool:
         bool(token),
         user_id,
     )
-    deduplicator = RequestDeduplicator(_request_store_path(hass))
+    deduplicator = RequestDeduplicator(
+        _request_store_path(
+            hass,
+            entry.entry_id,
+            migrate_legacy=(device_id == identity["device_id"]),
+        )
+    )
     await deduplicator.load()
     client = HaBridgeClient(
         hass,
@@ -73,7 +80,12 @@ async def async_setup_entry(hass: Any, entry: Any) -> bool:
         on_auth_failed=lambda: entry.async_start_reauth(hass),
     )
     bucket = hass.data.setdefault(DOMAIN, {})
-    logout_biz_data = bucket.pop("logout_biz_data", None)
+    logout_by_device = bucket.get("logout_biz_data_by_device")
+    logout_biz_data = (
+        logout_by_device.pop(device_id, None)
+        if isinstance(logout_by_device, dict)
+        else None
+    )
     if logout_biz_data:
         client.mark_logout(logout_biz_data)
     bucket[entry.entry_id] = client
@@ -82,11 +94,25 @@ async def async_setup_entry(hass: Any, entry: Any) -> bool:
     return True
 
 
-def _request_store_path(hass: Any) -> str | None:
+def _request_store_path(
+    hass: Any,
+    entry_id: str | None = None,
+    *,
+    migrate_legacy: bool = False,
+) -> str | None:
     path = getattr(getattr(hass, "config", None), "path", None)
     if not callable(path):
         return None
-    return path(".yuanbao_bridge_requests.json")
+    legacy_path = path(".yuanbao_bridge_requests.json")
+    if not entry_id:
+        return legacy_path
+    scoped_path = path(f".yuanbao_bridge_requests_{entry_id}.json")
+    if migrate_legacy and not os.path.exists(scoped_path) and os.path.exists(legacy_path):
+        try:
+            os.replace(legacy_path, scoped_path)
+        except OSError as err:
+            _LOGGER.warning("Failed to migrate legacy request store: %s", err)
+    return scoped_path
 
 
 async def async_unload_entry(hass: Any, entry: Any) -> bool:
@@ -108,6 +134,9 @@ async def async_remove_entry(hass: Any, entry: Any) -> None:
     biz_data = build_logout_biz_data(LOGOUT_INTEGRATION_REMOVED)
     bucket = store.setdefault(DOMAIN, {})
     bucket["logout_biz_data"] = biz_data
+    device_id = str((getattr(entry, "data", None) or {}).get(CONF_DEVICE_ID) or "")
+    if device_id:
+        bucket.setdefault("logout_biz_data_by_device", {})[device_id] = biz_data
     client = bucket.get(entry.entry_id)
     if client is not None:
         client.mark_logout(biz_data)

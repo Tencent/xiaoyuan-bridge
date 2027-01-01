@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from dataclasses import dataclass
 from html import escape
 from typing import Any, Optional
@@ -199,13 +200,35 @@ class XiaoYuanBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         return await self._async_begin_qr("reauth")
 
+    def _existing_entries(self) -> list[Any]:
+        getter = getattr(self, "_async_current_entries", None)
+        if callable(getter):
+            return list(getter())
+        return []
+
+    async def _async_resolve_identity(self, origin: str) -> dict[str, str]:
+        entry = None
+        if origin == "reauth":
+            entry = self._get_reauth_entry()
+        elif origin == "reconfigure":
+            entry = self._get_reconfigure_entry()
+        if entry is not None:
+            identity = await async_get_ha_identity(self.hass)
+            existing_device_id = str((getattr(entry, "data", None) or {}).get(CONF_DEVICE_ID) or "")
+            if existing_device_id:
+                return {**identity, "device_id": existing_device_id}
+            return identity
+        if self._existing_entries():
+            return await async_get_ha_identity(self.hass, salt=uuid.uuid4().hex)
+        return await async_get_ha_identity(self.hass)
+
     async def _async_begin_qr(self, origin: str) -> ConfigFlowResult:
         self._cancel_qr_task()
         self._qr_session = None
         self._qr_credential = None
         self._qr_failure_reason = None
         self._qr_origin = origin
-        identity = await async_get_ha_identity(self.hass)
+        identity = await self._async_resolve_identity(origin)
         endpoints = self._flow_endpoints()
         _LOGGER.info(
             "QR login started: origin=%s env=%s",
@@ -333,6 +356,17 @@ class XiaoYuanBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
             errors={},
         )
 
+    def _next_entry_title(self, existing: list[Any]) -> str:
+        if not existing:
+            return TITLE
+        used_titles = {str(getattr(item, "title", "") or "") for item in existing}
+        if TITLE not in used_titles:
+            return TITLE
+        index = 2
+        while f"{TITLE} {index}" in used_titles:
+            index += 1
+        return f"{TITLE} {index}"
+
     async def async_step_qrcode_success(
         self, _user_input: Optional[dict[str, Any]] = None
     ) -> ConfigFlowResult:
@@ -358,26 +392,50 @@ class XiaoYuanBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
             self._qr_origin,
             data[CONF_USER_ID],
         )
+        existing = self._existing_entries()
         if self._qr_origin == "user":
-            await self.async_set_unique_id(data[CONF_DEVICE_ID])
+            if any(
+                str((getattr(item, "data", None) or {}).get(CONF_USER_ID) or "")
+                == data[CONF_USER_ID]
+                for item in existing
+            ):
+                self._qr_credential = None
+                return self.async_abort(reason="already_configured")
+            await self.async_set_unique_id(data[CONF_USER_ID])
             self._abort_if_unique_id_configured()
             result = self.async_create_entry(
-                title=TITLE,
+                title=self._next_entry_title(existing),
                 data=data,
                 options={
                     CONF_YB_ENV: self._chosen_env or suggested_env(None),
                     CONF_RELAY_BASE_URL: self._chosen_relay,
                 },
             )
-        elif self._qr_origin == "reconfigure":
-            result = self.async_update_reload_and_abort(
-                self._get_reconfigure_entry(), title=TITLE, data=data
-            )
         else:
-            result = self.async_update_reload_and_abort(
-                self._get_reauth_entry(), title=TITLE, data=data
+            entry = (
+                self._get_reconfigure_entry()
+                if self._qr_origin == "reconfigure"
+                else self._get_reauth_entry()
             )
-        self._notify_pairing_success()
+            entry_id = getattr(entry, "entry_id", None)
+            expected_user_id = str(
+                (getattr(entry, "data", None) or {}).get(CONF_USER_ID) or ""
+            )
+            if expected_user_id and expected_user_id != data[CONF_USER_ID]:
+                self._qr_credential = None
+                return self.async_abort(reason="account_mismatch")
+            if not expected_user_id and any(
+                getattr(item, "entry_id", None) != entry_id
+                and str((getattr(item, "data", None) or {}).get(CONF_USER_ID) or "")
+                == data[CONF_USER_ID]
+                for item in existing
+            ):
+                self._qr_credential = None
+                return self.async_abort(reason="already_configured")
+            result = self.async_update_reload_and_abort(
+                entry, title=getattr(entry, "title", None) or TITLE, data=data
+            )
+        self._notify_pairing_success(data[CONF_DEVICE_ID])
         self._qr_credential = None
         return result
 
@@ -402,14 +460,19 @@ class XiaoYuanBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
         if task is not None and not task.done():
             task.cancel()
 
-    def _notify_pairing_success(self) -> None:
+    def _notify_pairing_success(self, device_id: str = "") -> None:
         from homeassistant.components.persistent_notification import async_create
 
+        notification_id = (
+            f"{DOMAIN}_pairing_success_{device_id}"
+            if device_id
+            else f"{DOMAIN}_pairing_success"
+        )
         async_create(
             self.hass,
             message=txt.HA_SETUP_SUCCESS,
             title=txt.HA_SETUP_SUCCESS_TITLE,
-            notification_id=f"{DOMAIN}_pairing_success",
+            notification_id=notification_id,
         )
 
 

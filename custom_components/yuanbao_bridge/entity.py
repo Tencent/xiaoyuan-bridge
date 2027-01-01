@@ -23,7 +23,7 @@ class XiaoYuanBridgeEntity:
     def device_info(self) -> DeviceInfo:
         return DeviceInfo(
             identifiers={(DOMAIN, self._entry.entry_id)},
-            name=TITLE,
+            name=getattr(self._entry, "title", None) or TITLE,
             manufacturer="XiaoYuan",
             model="HA Outbound Bridge Demo",
         )

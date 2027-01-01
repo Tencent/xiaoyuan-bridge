@@ -3,7 +3,7 @@
   "name": "小元智家 XiaoYuan Home",
   "version": "1.0.0",
   "config_flow": true,
-  "single_config_entry": true,
+  "single_config_entry": false,
   "dependencies": [
     "conversation"
   ],
