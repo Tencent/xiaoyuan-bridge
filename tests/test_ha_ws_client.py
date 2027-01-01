@@ -11,6 +11,7 @@ from custom_components.yuanbao_bridge.const import (
     CONF_CHAIN_ISSUED_AT,
     CONF_TOKEN_EXPIRES_AT,
     EVENT_CORE_CONFIG_UPDATE,
+    EVENT_HOMEASSISTANT_STOP,
     STATUS_CONNECTED,
     STATUS_KICKED_OUT,
     STATUS_OFFLINE,
@@ -540,6 +541,253 @@ class CoreConfigListenerTest(unittest.IsolatedAsyncioTestCase):
             await bare.start()
         await bare._async_handle_core_config_updated(None)
         await bare.stop()
+
+
+class BackgroundTaskAndStopListenerTest(unittest.IsolatedAsyncioTestCase):
+    async def test_ha_lifecycle_startup_nonblocking_and_stop_drains_runner(self):
+        hass = FakeHass()
+        entry = FakeEntry()
+        entry_bg_tasks = []
+        hass_bg_calls = []
+        once_listeners = []
+        unsubscribed = []
+
+        def entry_bg(hass_arg, coro, name):
+            task = asyncio.get_running_loop().create_task(coro)
+            entry_bg_tasks.append((hass_arg, name, task))
+            return task
+
+        def hass_bg(coro, name):
+            hass_bg_calls.append(name)
+            return asyncio.get_running_loop().create_task(coro)
+
+        def listen_once(event_type, callback):
+            once_listeners.append((event_type, callback))
+            return lambda: unsubscribed.append(event_type)
+
+        entry.async_create_background_task = entry_bg
+        hass.async_create_background_task = hass_bg
+        hass.bus = SimpleNamespace(async_listen_once=listen_once)
+
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        class FakeTransport:
+            def __init__(self, client, config):
+                self.stop_calls = 0
+
+            async def async_run(self):
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    stopped.set()
+
+            async def async_stop(self):
+                self.stop_calls += 1
+
+        client = make_client(
+            hass=hass,
+            entry=entry,
+            gateway_url="wss://example.invalid/ws",
+            protocol_ready=True,
+        )
+        with patch("custom_components.yuanbao_bridge.ws_transport.HaWsTransport", FakeTransport):
+            await client.start()
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+            # Foreground task list is empty -> HA bootstrap wrap-up is not blocked.
+            self.assertEqual(hass.tasks, [])
+            self.assertEqual(hass_bg_calls, [])
+            self.assertEqual(len(entry_bg_tasks), 1)
+            self.assertEqual(entry_bg_tasks[0][:2], (hass, "yuanbao_bridge_ws"))
+            runner_task = entry_bg_tasks[0][2]
+            self.assertFalse(runner_task.done())
+            self.assertEqual([e for e, _ in once_listeners], [EVENT_HOMEASSISTANT_STOP])
+
+            # Firing EVENT_HOMEASSISTANT_STOP cleanly drains the runner task.
+            await once_listeners[0][1](SimpleNamespace())
+            self.assertTrue(stopped.is_set())
+            self.assertTrue(runner_task.done())
+            self.assertEqual(unsubscribed, [])
+            self.assertEqual(client.status, STATUS_OFFLINE)
+
+            # Reconnect after HA shutdown is ignored.
+            await client.async_reconnect()
+            self.assertIsNone(client._transport)
+            self.assertEqual(len(entry_bg_tasks), 1)
+
+    async def test_ws_transport_falls_back_to_hass_background_task(self):
+        hass = FakeHass()
+        hass_bg_tasks = []
+
+        def hass_bg(coro, name):
+            task = asyncio.get_running_loop().create_task(coro)
+            hass_bg_tasks.append((name, task))
+            return task
+
+        hass.async_create_background_task = hass_bg
+        started = asyncio.Event()
+
+        class FakeTransport:
+            def __init__(self, client, config):
+                pass
+
+            async def async_run(self):
+                started.set()
+                await asyncio.Event().wait()
+
+            async def async_stop(self):
+                pass
+
+        client = make_client(
+            hass=hass,
+            gateway_url="wss://example.invalid/ws",
+            protocol_ready=True,
+        )
+        with patch("custom_components.yuanbao_bridge.ws_transport.HaWsTransport", FakeTransport):
+            await client.start()
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+            self.assertEqual(hass_bg_tasks[0][0], "yuanbao_bridge_ws")
+            self.assertEqual(hass.tasks, [])
+            await client.stop()
+            self.assertTrue(hass_bg_tasks[0][1].done())
+
+    async def test_ws_transport_falls_back_to_async_create_task(self):
+        hass = FakeHass()
+        started = asyncio.Event()
+
+        class FakeTransport:
+            def __init__(self, client, config):
+                pass
+
+            async def async_run(self):
+                started.set()
+                await asyncio.Event().wait()
+
+            async def async_stop(self):
+                pass
+
+        client = make_client(
+            hass=hass,
+            gateway_url="wss://example.invalid/ws",
+            protocol_ready=True,
+        )
+        with patch("custom_components.yuanbao_bridge.ws_transport.HaWsTransport", FakeTransport):
+            await client.start()
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+            self.assertEqual(len(hass.tasks), 1)
+            await client.stop()
+            self.assertTrue(hass.tasks[0].done())
+
+    async def test_concurrent_stop_and_hass_stop_is_serialized(self):
+        hass = FakeHass()
+        once_listeners = []
+        hass.bus = SimpleNamespace(
+            async_listen_once=lambda event_type, cb: (
+                once_listeners.append((event_type, cb)) or (lambda: None)
+            )
+        )
+        release_stop = asyncio.Event()
+        stop_entered = asyncio.Event()
+        stop_calls = 0
+
+        class SlowStopTransport:
+            def __init__(self, client, config):
+                pass
+
+            async def async_run(self):
+                await asyncio.Event().wait()
+
+            async def async_stop(self):
+                nonlocal stop_calls
+                stop_calls += 1
+                stop_entered.set()
+                await release_stop.wait()
+
+        client = make_client(
+            hass=hass,
+            gateway_url="wss://example.invalid/ws",
+            protocol_ready=True,
+        )
+        with patch("custom_components.yuanbao_bridge.ws_transport.HaWsTransport", SlowStopTransport):
+            await client.start()
+            t1 = asyncio.create_task(once_listeners[0][1](SimpleNamespace()))
+            await asyncio.wait_for(stop_entered.wait(), timeout=2.0)
+            t2 = asyncio.create_task(client.stop())
+            # Reconnect during in-flight stop must be ignored.
+            await client.async_reconnect()
+            self.assertIsNone(client._transport)
+            release_stop.set()
+            await asyncio.gather(t1, t2)
+            self.assertEqual(stop_calls, 1)
+            self.assertTrue(all(t.done() for t in hass.tasks))
+
+    async def test_task_factory_failure_rolls_back_transport_and_listeners(self):
+        hass = FakeHass()
+        entry = FakeEntry()
+        unsubscribed = []
+        hass.bus = SimpleNamespace(
+            async_listen_once=lambda event_type, cb: (lambda: unsubscribed.append(event_type))
+        )
+
+        def broken_factory(hass_arg, coro, name):
+            raise RuntimeError("scheduler rejected task")
+
+        entry.async_create_background_task = broken_factory
+        client = make_client(
+            hass=hass,
+            entry=entry,
+            gateway_url="wss://example.invalid/ws",
+            protocol_ready=True,
+        )
+        with self.assertRaises(RuntimeError):
+            await client.start()
+        self.assertIsNone(client._transport)
+        self.assertEqual(unsubscribed, [EVENT_HOMEASSISTANT_STOP])
+
+    async def test_stop_unsubscribes_hass_stop_listener_on_unload(self):
+        hass = FakeHass()
+        unsubscribed = []
+        hass.bus = SimpleNamespace(
+            async_listen_once=lambda event_type, cb: (lambda: unsubscribed.append(event_type))
+        )
+        client = make_client(hass=hass)
+        await client.start()
+        await client.stop()
+        self.assertEqual(unsubscribed, [EVENT_HOMEASSISTANT_STOP])
+
+    async def test_transport_async_stop_drains_child_tasks(self):
+        from custom_components.yuanbao_bridge.ws_transport import HaWsTransport
+
+        client = make_client(
+            gateway_url="wss://example.invalid/ws",
+            protocol_ready=True,
+        )
+        transport = HaWsTransport(client, {"url": "wss://example.invalid/ws"})
+        cmd_done = asyncio.Event()
+        rpt_done = asyncio.Event()
+
+        async def pending_cmd():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cmd_done.set()
+
+        async def pending_rpt():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                rpt_done.set()
+
+        cmd_task = asyncio.create_task(pending_cmd())
+        transport._tasks.add(cmd_task)
+        transport._spawn_report_task(pending_rpt())
+        await asyncio.sleep(0)
+        await transport.async_stop()
+        self.assertTrue(cmd_done.is_set())
+        self.assertTrue(rpt_done.is_set())
+        self.assertEqual(transport._tasks, set())
+        self.assertEqual(transport._report_tasks, set())
 
 
 if __name__ == "__main__":

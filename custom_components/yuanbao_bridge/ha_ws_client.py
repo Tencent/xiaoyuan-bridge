@@ -31,6 +31,7 @@ from .const import (
     CONF_TOKEN_EXPIRES_AT,
     CONF_USER_ID,
     EVENT_CORE_CONFIG_UPDATE,
+    EVENT_HOMEASSISTANT_STOP,
     HA_WS_APP_BUNDLE_ID,
     HA_WS_BIND_MODE,
     HA_WS_ENV_NAME,
@@ -133,6 +134,9 @@ class HaBridgeClient:
         self._transport: Any = None
         self._last_command: Optional[dict[str, Any]] = None
         self._core_config_unsub: Optional[Callable[[], None]] = None
+        self._stop_unsub: Optional[Callable[[], None]] = None
+        self._shutdown_requested = False
+        self._stop_lock: Optional[asyncio.Lock] = None
 
     @property
     def hass(self) -> Any:
@@ -224,19 +228,63 @@ class HaBridgeClient:
                 txt.HA_REASON_MISSING_GATEWAY_PARAMS.format(missing=", ".join(missing)),
             )
             return
-        self._transport = HaWsTransport(self, config)
-        self._create_task(self._transport.async_run())
+        transport = HaWsTransport(self, config)
+        coro = transport.async_run()
+        try:
+            self._create_task(
+                coro,
+                background=True,
+                name="yuanbao_bridge_ws",
+            )
+        except Exception:
+            coro.close()
+            raise
+        self._transport = transport
 
     async def start(self) -> None:
+        if self._shutdown_requested:
+            return
         self._stopping = False
         if not self._token or not self._user_id or not self._device_id:
             self._set_status(STATUS_REAUTH_REQUIRED, txt.HA_REASON_MISSING_TICKET)
             return
         self._set_status(self._baseline_status(), self._baseline_error())
+        self._subscribe_hass_stop()
         self._schedule_refresh()
         if self._protocol_ready:
-            self._start_transport()
+            try:
+                self._start_transport()
+            except Exception:
+                self._cancel_refresh_timer()
+                self._unsubscribe_hass_stop()
+                raise
             self._subscribe_core_config()
+
+    def _subscribe_hass_stop(self) -> None:
+        """Stop transport and cancel tasks cleanly when Home Assistant shuts down."""
+        if self._stop_unsub is not None:
+            return
+        listen_once = getattr(getattr(self._hass, "bus", None), "async_listen_once", None)
+        if not callable(listen_once):
+            return
+        self._stop_unsub = listen_once(
+            EVENT_HOMEASSISTANT_STOP, self._async_handle_hass_stop
+        )
+
+    def _unsubscribe_hass_stop(self) -> None:
+        unsub = self._stop_unsub
+        self._stop_unsub = None
+        if unsub is None:
+            return
+        try:
+            unsub()
+        except Exception:  # pylint: disable=broad-except
+            _LOGGER.exception("Failed to cancel homeassistant_stop listener")
+
+    async def _async_handle_hass_stop(self, _event: Any) -> None:
+        self._shutdown_requested = True
+        self._stop_unsub = None
+        await self.stop()
 
     def _subscribe_core_config(self) -> None:
         """Protocol 4.6: location_name 变化（用户在 HA 里改或 rename 推送）时上报 update."""
@@ -268,22 +316,26 @@ class HaBridgeClient:
 
     async def stop(self) -> None:
         self._stopping = True
-        self._cancel_refresh_timer()
-        self._unsubscribe_core_config()
-        if self._transport is not None:
-            await self._transport.async_stop()
+        if self._stop_lock is None:
+            self._stop_lock = asyncio.Lock()
+        async with self._stop_lock:
+            self._cancel_refresh_timer()
+            self._unsubscribe_core_config()
+            self._unsubscribe_hass_stop()
+            transport = self._transport
             self._transport = None
-        tasks = list(self._background_tasks)
-        for task in tasks:
-            task.cancel()
-        for task in tasks:
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
-        self._background_tasks.clear()
-        self._set_status(STATUS_OFFLINE)
+            if transport is not None:
+                await transport.async_stop()
+            tasks = list(self._background_tasks)
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            self._background_tasks.clear()
+            self._set_status(STATUS_OFFLINE)
 
     async def async_reconnect(self) -> None:
-        if self.auth_failed:
+        if self.auth_failed or self._stopping or self._shutdown_requested:
             return
         if self._transport is not None:
             await self._transport.async_force_reconnect()
@@ -498,9 +550,33 @@ class HaBridgeClient:
             return txt.HA_REASON_NO_ENDPOINT
         return txt.HA_REASON_CONNECTING
 
-    def _create_task(self, coroutine: Any, *, track: bool = True) -> Any:
-        create = getattr(self._hass, "async_create_task", None)
-        task = create(coroutine) if callable(create) else asyncio.create_task(coroutine)
+    def _create_task(
+        self,
+        coroutine: Any,
+        *,
+        track: bool = True,
+        background: bool = False,
+        name: Optional[str] = None,
+    ) -> Any:
+        task: Any = None
+        if background:
+            task_name = name or "yuanbao_bridge_background"
+            entry_create = getattr(self._entry, "async_create_background_task", None)
+            if callable(entry_create):
+                task = entry_create(self._hass, coroutine, task_name)
+            else:
+                hass_bg_create = getattr(
+                    self._hass, "async_create_background_task", None
+                )
+                if callable(hass_bg_create):
+                    task = hass_bg_create(coroutine, task_name)
+        if task is None:
+            create = getattr(self._hass, "async_create_task", None)
+            task = (
+                create(coroutine)
+                if callable(create)
+                else asyncio.create_task(coroutine)
+            )
         if track:
             self._background_tasks.add(task)
             task.add_done_callback(self._background_tasks.discard)

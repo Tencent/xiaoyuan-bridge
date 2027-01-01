@@ -409,6 +409,8 @@ STATUS_STOPPED = "stopped"
 
 # homeassistant.const.EVENT_CORE_CONFIG_UPDATE; location_name 变化时触发 update 上报（协议 4.6）
 EVENT_CORE_CONFIG_UPDATE = "core_config_updated"
+# homeassistant.const.EVENT_HOMEASSISTANT_STOP; HA 关机时主动停止长连接，避免阻塞关机阶段
+EVENT_HOMEASSISTANT_STOP = "homeassistant_stop"
 
 # HaReportRsp codes (protocol v0.7 section 5.4).
 REPORT_CODE_UNBOUND = 2001

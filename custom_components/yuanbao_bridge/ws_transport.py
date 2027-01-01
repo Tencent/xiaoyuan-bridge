@@ -161,10 +161,16 @@ class HaWsTransport:
         if self._ws is not None:
             with contextlib.suppress(Exception):
                 await self._ws.close()
-        for task in list(self._tasks):
+        await self._cancel_and_drain(self._tasks)
+        await self._cancel_and_drain(self._report_tasks)
+
+    async def _cancel_and_drain(self, tasks: set[asyncio.Task]) -> None:
+        pending = list(tasks)
+        tasks.clear()
+        for task in pending:
             task.cancel()
-        self._tasks.clear()
-        self._cancel_report_tasks()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     def _spawn_report_task(self, coroutine: Any) -> None:
         task = asyncio.create_task(coroutine)
@@ -453,15 +459,15 @@ class HaWsTransport:
 
     async def _cleanup_session(self) -> None:
         if self._heartbeat is not None:
-            self._heartbeat.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._heartbeat
+            heartbeat = self._heartbeat
             self._heartbeat = None
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
         for future in self._pending.values():
             if not future.done():
                 future.cancel()
         self._pending.clear()
-        self._cancel_report_tasks()
+        await self._cancel_and_drain(self._report_tasks)
         self._session_ready = False
         self._reported_ha_name = None
         self._ws = None
